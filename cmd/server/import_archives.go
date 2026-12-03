@@ -57,8 +57,10 @@ func runImportArchives(args []string) int {
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "用法: WeKnora import-archives --dir <目录> --kb-id <知识库ID>\n\n"+
 			"扫描目录下的所有 .zip 与包含文档的子目录（跳过 imported/、failed/ 与隐藏目录），逐个导入指定知识库。\n"+
-			"目录结构与 zip 解压后一致的文件夹可直接作为包导入，无需压缩；若导入目录本身就是要导入的内容，\n"+
-			"将整体作为一个包导入并保留原位。包体积预算由 LOCAL_IMPORT_* 环境变量控制，默认为放宽后的有限上限。\n")
+			"目录结构与 zip 解压后一致的文件夹可直接作为包导入，无需压缩；目录包会保留其在导入目录下的名称作为\n"+
+			"知识库的顶层目录层级（如 安徽/24年结算单/...），多个目录包不会在知识库中合并；zip 包仍以包内结构为准；\n"+
+			"若导入目录本身就是要导入的内容，将整体作为一个包导入并保留原位。\n"+
+			"包体积预算由 LOCAL_IMPORT_* 环境变量控制，默认为放宽后的有限上限。\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {

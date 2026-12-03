@@ -321,6 +321,33 @@ func TestMoveLocalArchive_Directory(t *testing.T) {
 	}
 }
 
+// TestLocalDirNamePrefix pins the batch-mode KB naming fix: a directory
+// package's entries must carry the package's mounted name (its path relative
+// to the import root) so folder_path keeps the top-level directory level —
+// without it, 安徽/24年结算单 would import as just 24年结算单 and sibling
+// provinces would merge into one folder. The import root itself yields no
+// prefix (entries are already root-relative).
+func TestLocalDirNamePrefix(t *testing.T) {
+	root := t.TempDir()
+	cases := []struct {
+		dir  string
+		want string
+	}{
+		{root, ""},
+		{filepath.Join(root, "安徽"), "安徽"},
+		{filepath.Join(root, "内蒙", "unit"), "内蒙/unit"},
+		{filepath.Join(root, "./山东"), "山东"},
+	}
+	for _, c := range cases {
+		if got := localDirNamePrefix(root, c.dir); got != c.want {
+			t.Fatalf("localDirNamePrefix(%q) = %q, want %q", c.dir, got, c.want)
+		}
+	}
+	if got := localDirNamePrefix(root, filepath.Dir(root)); got != "" {
+		t.Fatalf("escape dir = %q, want empty", got)
+	}
+}
+
 // TestImportLocalDir_MovesEmptyUnitsToFailed keeps unusable directory
 // packages traceable: a unit without documents fails with a clear error and
 // moves to failed/, while the import root as a unit stays in place (it

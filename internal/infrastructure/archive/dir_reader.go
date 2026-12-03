@@ -18,14 +18,22 @@ import (
 // the `import-archives` subcommand import a mounted folder directly, with no
 // zip step.
 //
-// Entry names are slash-separated paths relative to the folder root — the
-// same normalized shape zip entries get. The same junk filter applies
+// Entry names are slash-separated paths relative to the folder root, joined
+// below prefix when one is given — the same normalized shape zip entries get.
+// The prefix carries the package's own location inside the import tree (its
+// top-level directory name, in practice) so a batch of mounted folders keeps
+// each folder's name as a knowledge-base folder level: without it, folder
+// paths and titles would start below the package root and sibling packages
+// would merge into the same KB folders. An empty prefix (the import root as
+// one package) keeps names relative to the root, which already carries every
+// level below the mount. The same junk filter applies
 // (__MACOSX, ._*, .DS_Store, Thumbs.db), symlinks and other non-regular
 // files are skipped (a link must not pull in content from outside the
 // folder), and the Limits budgets are enforced exactly like the zip reader:
 // MaxEntries at open, MaxExpandedBytes/MaxSingleEntryBytes lazily at Read.
 type DirectoryArchive struct {
 	root     string
+	prefix   string
 	names    []string
 	paths    map[string]string
 	limits   Limits
@@ -34,9 +42,10 @@ type DirectoryArchive struct {
 }
 
 // OpenDirectory walks the extracted package folder and indexes its regular
-// files. File contents are not read here; Read enforces the byte budgets
-// lazily, so a manifest scan costs only what the Markdown files weigh.
-func OpenDirectory(root string, limits Limits) (*DirectoryArchive, error) {
+// files, exposing them under prefix (pass "" for plain root-relative names).
+// File contents are not read here; Read enforces the byte budgets lazily, so
+// a manifest scan costs only what the Markdown files weigh.
+func OpenDirectory(root, prefix string, limits Limits) (*DirectoryArchive, error) {
 	if limits.MaxEntries <= 0 {
 		limits = DefaultLimits()
 	}
@@ -46,8 +55,13 @@ func OpenDirectory(root string, limits Limits) (*DirectoryArchive, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrBadArchive, err)
 	}
+	prefix = path.Clean(filepath.ToSlash(prefix))
+	if prefix == "." {
+		prefix = ""
+	}
 	d := &DirectoryArchive{
 		root:   realRoot,
+		prefix: prefix,
 		paths:  make(map[string]string),
 		limits: limits,
 	}
@@ -84,6 +98,10 @@ func OpenDirectory(root string, limits Limits) (*DirectoryArchive, error) {
 			d.skipped = append(d.skipped, SkippedEntry{Name: name, Reason: "非常规文件（链接等），已忽略"})
 			return nil
 		}
+		// Safety and junk checks ran on the root-relative name; the stored key
+		// joins the package prefix so lookups, reports and the manifest all
+		// see the package's place in the import tree.
+		name = d.prefixed(name)
 		if _, dup := d.paths[name]; dup {
 			d.skipped = append(d.skipped, SkippedEntry{Name: name, Reason: "重复路径，保留首个"})
 			return nil
@@ -100,6 +118,15 @@ func OpenDirectory(root string, limits Limits) (*DirectoryArchive, error) {
 	}
 	sort.Strings(d.names)
 	return d, nil
+}
+
+// prefixed joins the package prefix below one root-relative name. An empty
+// prefix returns the name unchanged.
+func (d *DirectoryArchive) prefixed(name string) string {
+	if d.prefix == "" {
+		return name
+	}
+	return path.Join(d.prefix, name)
 }
 
 // Names returns the loadable entry names, sorted.
@@ -134,7 +161,7 @@ func (d *DirectoryArchive) documentLimit() int {
 
 // Read loads one file with the package's byte budgets enforced, mirroring
 // the zip reader: single-file and total caps apply to the bytes actually
-// read.
+// read. Names are prefixed package paths, exactly as Names reports them.
 func (d *DirectoryArchive) Read(name string) ([]byte, error) {
 	p, ok := d.paths[name]
 	if !ok {

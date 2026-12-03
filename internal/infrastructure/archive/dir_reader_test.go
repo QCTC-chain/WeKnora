@@ -44,7 +44,7 @@ func TestOpenDirectory_NamesJunkAndSkips(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	d, err := OpenDirectory(root, Limits{MaxDocuments: 10, MaxEntries: 100})
+	d, err := OpenDirectory(root, "", Limits{MaxDocuments: 10, MaxEntries: 100})
 	if err != nil {
 		t.Fatalf("OpenDirectory: %v", err)
 	}
@@ -81,7 +81,7 @@ func TestOpenDirectory_BuildManifest(t *testing.T) {
 		"docs/spec.pdf":   "%PDF",
 		"docs/ignore.bin": "unsupported",
 	})
-	d, err := OpenDirectory(root, Limits{MaxDocuments: 10, MaxEntries: 100, MaxExpandedBytes: 1 << 20, MaxSingleEntryBytes: 1 << 20, MaxImageBytes: 1 << 20})
+	d, err := OpenDirectory(root, "", Limits{MaxDocuments: 10, MaxEntries: 100, MaxExpandedBytes: 1 << 20, MaxSingleEntryBytes: 1 << 20, MaxImageBytes: 1 << 20})
 	if err != nil {
 		t.Fatalf("OpenDirectory: %v", err)
 	}
@@ -118,12 +118,12 @@ func TestOpenDirectory_Limits(t *testing.T) {
 		"a.png": "PNG",
 	})
 
-	if _, err := OpenDirectory(root, Limits{MaxDocuments: 10, MaxEntries: 1}); err != ErrTooManyFiles {
+	if _, err := OpenDirectory(root, "", Limits{MaxDocuments: 10, MaxEntries: 1}); err != ErrTooManyFiles {
 		t.Fatalf("MaxEntries=1 err = %v, want ErrTooManyFiles", err)
 	}
 
 	tight := Limits{MaxDocuments: 10, MaxEntries: 100, MaxExpandedBytes: 2, MaxSingleEntryBytes: 1 << 20}
-	d, err := OpenDirectory(root, tight)
+	d, err := OpenDirectory(root, "", tight)
 	if err != nil {
 		t.Fatalf("OpenDirectory: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestOpenDirectory_Limits(t *testing.T) {
 	}
 
 	big := writeDir(t, map[string]string{"big.bin": strings.Repeat("x", 4096)})
-	d2, err := OpenDirectory(big, Limits{MaxDocuments: 10, MaxEntries: 100, MaxExpandedBytes: 1 << 20, MaxSingleEntryBytes: 1024})
+	d2, err := OpenDirectory(big, "", Limits{MaxDocuments: 10, MaxEntries: 100, MaxExpandedBytes: 1 << 20, MaxSingleEntryBytes: 1024})
 	if err != nil {
 		t.Fatalf("OpenDirectory: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestOpenDirectory_Limits(t *testing.T) {
 		"a.md":  "![x](a.png)",
 		"a.png": strings.Repeat("P", 100),
 	})
-	d3, err := OpenDirectory(small, Limits{MaxDocuments: 10, MaxEntries: 100, MaxExpandedBytes: 1 << 20, MaxSingleEntryBytes: 1 << 20, MaxImageBytes: 10})
+	d3, err := OpenDirectory(small, "", Limits{MaxDocuments: 10, MaxEntries: 100, MaxExpandedBytes: 1 << 20, MaxSingleEntryBytes: 1 << 20, MaxImageBytes: 10})
 	if err != nil {
 		t.Fatalf("OpenDirectory: %v", err)
 	}
@@ -161,7 +161,7 @@ func TestOpenDirectory_Limits(t *testing.T) {
 // TestOpenDirectory_MissingRoot turns a bad mount into the same user-facing
 // error the zip path produces for a bad archive.
 func TestOpenDirectory_MissingRoot(t *testing.T) {
-	_, err := OpenDirectory(filepath.Join(t.TempDir(), "nope"), Limits{MaxEntries: 10})
+	_, err := OpenDirectory(filepath.Join(t.TempDir(), "nope"), "", Limits{MaxEntries: 10})
 	if err == nil || !strings.Contains(err.Error(), "无法读取") {
 		t.Fatalf("err = %v, want ErrBadArchive wrap", err)
 	}
@@ -171,7 +171,7 @@ func TestOpenDirectory_MissingRoot(t *testing.T) {
 // lets BuildManifest scan zips and folders through one signature.
 func TestDirectoryArchive_ImplementsArchiveSource(t *testing.T) {
 	root := writeDir(t, map[string]string{"a.md": "a"})
-	d, err := OpenDirectory(root, Limits{MaxDocuments: 5, MaxEntries: 10})
+	d, err := OpenDirectory(root, "", Limits{MaxDocuments: 5, MaxEntries: 10})
 	if err != nil {
 		t.Fatalf("OpenDirectory: %v", err)
 	}
@@ -179,5 +179,67 @@ func TestDirectoryArchive_ImplementsArchiveSource(t *testing.T) {
 	if len(src.Names()) != 1 || !src.Has("a.md") || src.documentLimit() != 5 {
 		t.Fatalf("ArchiveSource mismatch: names=%v has=%v limit=%d",
 			src.Names(), src.Has("a.md"), src.documentLimit())
+	}
+}
+
+// TestOpenDirectory_Prefix pins the batch-mode naming contract: entries are
+// exposed under the package prefix so the manifest's folder paths carry the
+// package's own mounted name (the fix for sibling packages merging into one
+// KB folder), image references resolve inside the prefixed namespace, and
+// an empty prefix keeps plain root-relative names.
+func TestOpenDirectory_Prefix(t *testing.T) {
+	root := writeDir(t, map[string]string{
+		"docs/a.md":     "![x](../images/x.png)\n![gone](images/gone.png)",
+		"images/x.png":  "PNGDATA",
+		"docs/spec.pdf": "%PDF",
+	})
+
+	d, err := OpenDirectory(root, "安徽", Limits{MaxDocuments: 10, MaxEntries: 100, MaxExpandedBytes: 1 << 20, MaxSingleEntryBytes: 1 << 20, MaxImageBytes: 1 << 20})
+	if err != nil {
+		t.Fatalf("OpenDirectory: %v", err)
+	}
+	got := strings.Join(d.Names(), "|")
+	want := strings.Join([]string{
+		"安徽/docs/a.md",
+		"安徽/docs/spec.pdf",
+		"安徽/images/x.png",
+	}, "|")
+	if got != want {
+		t.Fatalf("names = %q, want %q", got, want)
+	}
+	if !d.Has("安徽/docs/a.md") || d.Has("docs/a.md") {
+		t.Fatalf("Has must use prefixed names: 安徽/docs/a.md=%v docs/a.md=%v",
+			d.Has("安徽/docs/a.md"), d.Has("docs/a.md"))
+	}
+	data, err := d.Read("安徽/docs/a.md")
+	if err != nil || !strings.Contains(string(data), "![x]") {
+		t.Fatalf("read prefixed name: data=%q err=%v", data, err)
+	}
+	if _, err := d.Read("docs/a.md"); err == nil {
+		t.Fatal("read of unprefixed name must fail (strict lookup like the zip reader)")
+	}
+
+	m, err := BuildManifest(d)
+	if err != nil {
+		t.Fatalf("BuildManifest: %v", err)
+	}
+	if len(m.Documents) != 1 || m.Documents[0].Name != "安徽/docs/a.md" {
+		t.Fatalf("documents = %+v, want exactly 安徽/docs/a.md", m.Documents)
+	}
+	if doc := m.Documents[0]; doc.FolderPath != "安徽/docs" {
+		t.Fatalf("folder path = %q, want 安徽/docs", doc.FolderPath)
+	}
+	if len(m.Attachments) != 1 || m.Attachments[0].Name != "安徽/docs/spec.pdf" || m.Attachments[0].FolderPath != "安徽/docs" {
+		t.Fatalf("attachments = %+v, want prefixed 安徽/docs/spec.pdf", m.Attachments)
+	}
+
+	// An empty prefix keeps the plain root-relative names (import root as
+	// one package; nested dot prefixes normalize away).
+	d2, err := OpenDirectory(root, "./", Limits{MaxDocuments: 10, MaxEntries: 100})
+	if err != nil {
+		t.Fatalf("OpenDirectory with dot prefix: %v", err)
+	}
+	if got2 := strings.Join(d2.Names(), "|"); got2 != "docs/a.md|docs/spec.pdf|images/x.png" {
+		t.Fatalf("dot-prefix names = %q, want plain root-relative", got2)
 	}
 }

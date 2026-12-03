@@ -46,7 +46,11 @@ type localPackage struct {
 // A package is either a .zip file or a directory: mounted folders whose
 // sub-directories and files have the same shape as an extracted zip are
 // imported directly, with no zip step (archive.OpenDirectory adapts them
-// to the same read view the zip reader offers). When the mount itself is
+// to the same read view the zip reader offers). Directory packages carry
+// their own mounted name as the topmost knowledge-base folder level (see
+// importLocalDir), so a batch of mounted folders reproduces the mounted
+// tree verbatim; zip packages stay upload-faithful, taking their structure
+// from the zip contents alone. When the mount itself is
 // the content — no zips anywhere and at most one document-bearing
 // directory below the root — the root as a whole is imported as one
 // package and, being the mount point, kept in place instead of moved.
@@ -243,7 +247,19 @@ func (s *knowledgeService) importLocalDir(
 		return finishLocalPackage(ctx, rootDir, dirPath, item, rootUnit)
 	}
 
-	arc, err := archive.OpenDirectory(dirPath, archive.LocalImportLimits())
+	// Prefix the entries with the package's own location inside the import
+	// tree (its top-level directory name, in practice) so the knowledge-base
+	// folder tree mirrors the mounted tree: in batch mode every top-level
+	// directory is one package, and without the prefix the directory level
+	// itself would vanish from folder_path — sibling packages with same-named
+	// subfolders would silently merge into one KB folder. The import root as
+	// a unit needs no prefix: its entries are already relative to the root,
+	// so every level below the mount is part of the name.
+	namePrefix := localDirNamePrefix(rootDir, dirPath)
+	if rootUnit {
+		namePrefix = ""
+	}
+	arc, err := archive.OpenDirectory(dirPath, namePrefix, archive.LocalImportLimits())
 	if err != nil {
 		return fail(err)
 	}
@@ -265,6 +281,12 @@ func (s *knowledgeService) importLocalDir(
 // manifest from the opened source and run the standard import tail
 // (persist documents with duplicate detection, quota check and parse
 // enqueue), then copy the per-document outcomes into the item.
+//
+// Zip packages keep the upload-path naming: the structure inside the zip is
+// authoritative and the zip file name is not a folder level (a zip that
+// should carry one must contain it). Directory packages get their mounted
+// name prepended instead — see importLocalDir — so mounted folder trees are
+// reproduced verbatim in the knowledge base.
 func (s *knowledgeService) importLocalManifest(
 	ctx context.Context, kb *types.KnowledgeBase, fileSvc interfaces.FileService,
 	tenantID uint64, tenantInfo *types.Tenant, arc archive.ArchiveSource,
@@ -285,6 +307,22 @@ func (s *knowledgeService) importLocalManifest(
 	item.Failed = pkgReport.FailedCount()
 	item.SkippedFiles = len(pkgReport.Skipped)
 	return item, nil
+}
+
+// localDirNamePrefix returns the package's slash path relative to the
+// import root — the KB folder prefix its entries must carry so the mounted
+// directory itself shows up as a folder level. Unusable relatives (the root
+// itself, escapes) yield "": entries stay root-relative.
+func localDirNamePrefix(rootDir, dirPath string) string {
+	rel, err := filepath.Rel(rootDir, dirPath)
+	if err != nil {
+		return ""
+	}
+	rel = filepath.ToSlash(filepath.Clean(rel))
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
+		return ""
+	}
+	return rel
 }
 
 // finishLocalPackage logs the outcome and moves the processed package out of
@@ -323,7 +361,9 @@ func finishLocalPackage(ctx context.Context, rootDir, pkgPath string, item types
 // it is ignored exactly like the unsupported entry it would be during a zip
 // import. The managed imported/ and failed/ sub-directories and hidden
 // directories are not descended into; symlinks and other non-regular files
-// are ignored, mirroring the archive readers' own rules.
+// are ignored, mirroring the archive readers' own rules. Each directory
+// package keeps its path relative to the import root as a name prefix, so
+// sibling packages cannot merge into one KB folder.
 //
 // Mount-as-package: when no zip exists anywhere and at most one
 // document-bearing directory sits below the root, nothing is enumerated and
