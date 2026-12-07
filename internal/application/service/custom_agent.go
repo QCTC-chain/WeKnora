@@ -319,7 +319,15 @@ func (s *customAgentService) UpdateAgent(
 	if err := s.checkSharedAgentKBScope(ctx, existingAgent, agent.Config); err != nil {
 		return nil, err
 	}
+	// gateway_tool_policy is publish governance (M3-1): it changes only through
+	// the audited PATCH path (SetAgentPublished). A PUT replaces the whole
+	// config, and the caller's copy can predate a policy flip made in the
+	// publish panel — honoring the stale value here silently reverts what the
+	// gateway serves, and a republish then freezes the reverted policy into a
+	// new snapshot. Carry the stored value forward instead.
+	policy := existingAgent.Config.GatewayToolPolicy
 	existingAgent.Config = agent.Config
+	existingAgent.Config.GatewayToolPolicy = policy
 	existingAgent.UpdatedAt = time.Now()
 
 	// Ensure defaults
