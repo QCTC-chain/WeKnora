@@ -67,6 +67,9 @@ type bridgeCall struct {
 	ExpiresAt  time.Time
 }
 
+// errBridgeCallExpired marks a call ID past its stamped expiry.
+var errBridgeCallExpired = errors.New("gateway tool call expired")
+
 // decodeBridgeCallID verifies the stamp and expiry.
 func decodeBridgeCallID(key []byte, raw string, now time.Time) (bridgeCall, error) {
 	if !strings.HasPrefix(raw, bridgeCallIDPrefix) {
@@ -94,8 +97,8 @@ func decodeBridgeCallID(key []byte, raw string, now time.Time) (bridgeCall, erro
 	expiresAt := time.Unix(exp, 0)
 	if now.After(expiresAt) {
 		return bridgeCall{}, fmt.Errorf(
-			"gateway tool call expired at %s; send a fresh request to restart the turn",
-			expiresAt.UTC().Format(time.RFC3339))
+			"%w at %s; send a fresh request to restart the turn",
+			errBridgeCallExpired, expiresAt.UTC().Format(time.RFC3339))
 	}
 	return bridgeCall{
 		PromptID:   string(promptID),
@@ -196,11 +199,15 @@ func (m bridgeResultMap) byInternalID(id string) (bridgeResult, bool) {
 	return bridgeResult{}, false
 }
 
-// decodeBridgeResultMap extracts the tool-role answers from a follow-up
-// request. Every tool message must carry a gateway call ID; anything else is
-// a protocol error.
-func decodeBridgeResultMap(key []byte, msgs []ChatMessage, now time.Time) (bridgeResultMap, error) {
-	results := bridgeResultMap{}
+// decodeBridgeResults extracts the request's tool results in message order.
+// An OpenAI caller replays every earlier round's tool results as conversation
+// history; only the trailing batch answers the suspension. An ID past its
+// expiry fails the request only when nothing decodable follows it — that is
+// the answer batch expiring on the wire — while the same ID further back is
+// stale history the broker already settled and is dropped.
+func decodeBridgeResults(key []byte, msgs []ChatMessage, now time.Time) ([]bridgeResult, error) {
+	var results []bridgeResult
+	var staleTail error
 	for _, msg := range msgs {
 		if msg.Role != "tool" {
 			continue
@@ -209,13 +216,18 @@ func decodeBridgeResultMap(key []byte, msgs []ChatMessage, now time.Time) (bridg
 			return nil, errors.New("tool message without tool_call_id")
 		}
 		call, err := decodeBridgeCallID(key, msg.ToolCallID, now)
+		if errors.Is(err, errBridgeCallExpired) {
+			staleTail = fmt.Errorf("tool_call_id %q: %w", msg.ToolCallID, err)
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("tool_call_id %q: %v", msg.ToolCallID, err)
 		}
-		if prev, dup := results[msg.ToolCallID]; dup && prev.call.PromptID != call.PromptID {
-			return nil, fmt.Errorf("tool_call_id %q conflicts with another pending call", msg.ToolCallID)
-		}
-		results[msg.ToolCallID] = bridgeResult{call: call, content: msg.Content.Text}
+		staleTail = nil
+		results = append(results, bridgeResult{call: call, content: msg.Content.Text})
+	}
+	if staleTail != nil {
+		return nil, staleTail
 	}
 	return results, nil
 }

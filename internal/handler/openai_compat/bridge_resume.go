@@ -70,22 +70,22 @@ func (h *GatewayHandler) resumeToolBridge(
 		return
 	}
 
-	// 1. Decode the gateway call IDs out of the tool messages.
-	wireResults, err := decodeBridgeResultMap(toolBridgeKey(h.gateway), req.Messages, now)
+	// 1. Decode the tool results in message order. History rounds replay
+	// alongside the answer batch, so the answer is the trailing batch.
+	results, err := decodeBridgeResults(toolBridgeKey(h.gateway), req.Messages, now)
 	if err != nil {
 		writeProtoParam(c, proto, http.StatusBadRequest, "messages", err.Error())
 		return
 	}
-
-	// 2. All results in one request must answer the same suspended batch.
 	promptID := ""
-	for _, r := range wireResults {
-		if promptID == "" {
-			promptID = r.call.PromptID
-		} else if r.call.PromptID != promptID {
-			writeProtoParam(c, proto, http.StatusBadRequest, "messages",
-				"tool results span multiple pending tool-call batches; send one batch per request")
-			return
+	wireResults := bridgeResultMap{}
+	for _, r := range results {
+		wireResults[r.call.ToolCallID] = r
+		promptID = r.call.PromptID
+	}
+	for id, r := range wireResults {
+		if r.call.PromptID != promptID {
+			delete(wireResults, id)
 		}
 	}
 

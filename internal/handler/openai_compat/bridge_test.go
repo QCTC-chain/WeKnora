@@ -102,7 +102,7 @@ func TestValidateClientTools(t *testing.T) {
 	assert.Contains(t, err.Error(), "too many tools")
 }
 
-func TestDecodeBridgeResultMap(t *testing.T) {
+func TestDecodeBridgeResults(t *testing.T) {
 	key := []byte("k")
 	now := time.Now()
 	expiry := now.Add(time.Hour)
@@ -112,20 +112,48 @@ func TestDecodeBridgeResultMap(t *testing.T) {
 		{Role: "user", Content: ContentUnion{Text: "go"}},
 		{Role: "tool", ToolCallID: wire, Content: ContentUnion{Text: "file body"}},
 	}
-	results, err := decodeBridgeResultMap(key, msgs, now)
+	results, err := decodeBridgeResults(key, msgs, now)
 	require.NoError(t, err)
-	r, ok := results.byInternalID("call-b")
-	require.True(t, ok)
-	assert.Equal(t, "file body", r.content)
-	assert.Equal(t, "p1", r.call.PromptID)
+	require.Len(t, results, 1)
+	assert.Equal(t, "p1", results[0].call.PromptID)
+	assert.Equal(t, "file body", results[0].content)
+
+	// Message order is preserved, so the trailing batch is identifiable.
+	wire2 := encodeBridgeCallID(key, "p2", "call-c", &expiry, now)
+	results, err = decodeBridgeResults(key, []ChatMessage{
+		{Role: "tool", ToolCallID: wire, Content: ContentUnion{Text: "old"}},
+		{Role: "tool", ToolCallID: wire2, Content: ContentUnion{Text: "new"}},
+	}, now)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	assert.Equal(t, "p1", results[0].call.PromptID)
+	assert.Equal(t, "p2", results[1].call.PromptID)
+
+	// An expired ID followed by decodable ones is stale history, dropped.
+	expiredAt := now.Add(-time.Minute)
+	expired := encodeBridgeCallID(key, "p0", "call-a", &expiredAt, expiredAt.Add(-time.Hour))
+	results, err = decodeBridgeResults(key, []ChatMessage{
+		{Role: "tool", ToolCallID: expired, Content: ContentUnion{Text: "stale"}},
+		{Role: "tool", ToolCallID: wire, Content: ContentUnion{Text: "fresh"}},
+	}, now)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, "p1", results[0].call.PromptID)
+
+	// A trailing expired ID is the answer batch expiring: fatal.
+	_, err = decodeBridgeResults(key, []ChatMessage{
+		{Role: "tool", ToolCallID: wire, Content: ContentUnion{Text: "old"}},
+		{Role: "tool", ToolCallID: expired, Content: ContentUnion{Text: "stale"}},
+	}, now)
+	require.ErrorIs(t, err, errBridgeCallExpired)
 
 	// A tool message without an ID is a protocol error.
-	_, err = decodeBridgeResultMap(key, []ChatMessage{{Role: "tool", Content: ContentUnion{Text: "x"}}}, now)
+	_, err = decodeBridgeResults(key, []ChatMessage{{Role: "tool", Content: ContentUnion{Text: "x"}}}, now)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "without tool_call_id")
 
 	// A forged ID fails the MAC.
-	_, err = decodeBridgeResultMap(key, []ChatMessage{{Role: "tool", ToolCallID: bridgeCallIDPrefix + "junk"}}, now)
+	_, err = decodeBridgeResults(key, []ChatMessage{{Role: "tool", ToolCallID: bridgeCallIDPrefix + "junk"}}, now)
 	require.Error(t, err)
 }
 
