@@ -637,7 +637,10 @@ func (h *GatewayHandler) runGatewayTurn(
 
 	if bridge != nil {
 		// M3-1: no answer text is owed; the tool_calls response ends this
-		// request. The assistant message stays open (awaiting input).
+		// request. Mark the row awaiting input before responding: the
+		// follow-up's settle loop polls for the marker, and the caller may
+		// hang up as soon as the response lands.
+		markBridgeAwaitingInput(ctx, h.messages, assistantMsg)
 		return turnOutcome{usage: usage, bridge: bridge,
 			telemetry: &turnTelemetry{Rounds: rounds}}
 	}
@@ -840,6 +843,24 @@ func (h *GatewayHandler) createGatewaySession(
 		created.OwnerAuthSource = types.AuthSourceForBoundOwnerID(ownerID)
 	}
 	return created, nil
+}
+
+// markBridgeAwaitingInput persists the suspension marker the resume path's
+// settle loop polls for (awaitBridgeSettled). The web stream handler sets the
+// same marker on its suspension event (session/agent_stream_handler.go); the
+// gateway turns own their message rows, so they set it here. WithoutCancel
+// keeps the write alive when the API caller disconnects right after reading
+// the tool_calls frames — an unmarked row would time out every follow-up with
+// 409 run_not_settled and the reaper would then kill the run.
+func markBridgeAwaitingInput(
+	ctx context.Context, messages interfaces.MessageService, msg *types.Message,
+) {
+	msg.RunState = types.MessageRunStateAwaitingInput
+	msg.UpdatedAt = time.Now()
+	if err := messages.UpdateMessage(context.WithoutCancel(ctx), msg); err != nil {
+		logger.Warnf(ctx, "[gateway] failed to mark assistant message awaiting input: session=%s msg=%s err=%v",
+			msg.SessionID, msg.ID, err)
+	}
 }
 
 // finalizeGatewayMessage persists the aggregated answer on the assistant row,

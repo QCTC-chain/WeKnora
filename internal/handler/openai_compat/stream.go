@@ -851,10 +851,11 @@ func (h *GatewayHandler) runGatewayTurnStream(
 		stream.finishFrame(usage, meta)
 	default:
 		if susp := translator.bridge(); susp != nil {
-			// M3-1: the run parked on client-tool calls. Emit the tool_calls
-			// deltas, finish with reason "tool_calls", and leave the message
-			// open (awaiting input) for the follow-up results.
+			// M3-1: the run parked on client-tool calls. Mark the row awaiting
+			// input before the frames land, then emit the tool_calls deltas and
+			// finish with reason "tool_calls" for the follow-up results.
 			meta.BridgePending = true
+			markBridgeAwaitingInput(ctx, h.messages, assistantMsg)
 			stream.bridgeToolCalls(susp.outbound(toolBridgeKey(h.gateway), time.Now()))
 			stream.finishBridge(usage, meta)
 			return FinishToolCalls, usage, translator.telemetry()
