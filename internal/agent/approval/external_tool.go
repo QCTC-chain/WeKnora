@@ -78,7 +78,11 @@ func (g *Gate) RequestExternalToolCallAndWait(
 	wait := g.timeout
 	var suspend *hitl.SuspendSpec
 	if req.Snapshot != nil {
-		wait = g.hotWait
+		// Suspend at once. An external_tool_call can only be answered by the
+		// gateway caller, who learns of the prompt from the tool_calls response
+		// that follows suspension, so no in-memory answerer can ever arrive;
+		// the hot wait would be dead time before every tool_calls response.
+		wait = 0
 		suspend = &hitl.SuspendSpec{Snapshot: req.Snapshot, SnapshotVersion: req.SnapshotVersion}
 	}
 	out, err := g.broker.Await(ctx, hitl.Spec{
