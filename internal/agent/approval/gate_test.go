@@ -420,6 +420,29 @@ func TestGate_DeferredRunSuspendsAtOnce(t *testing.T) {
 	require.Less(t, time.Since(started), 5*time.Second, "a deferred run skips the hot wait")
 }
 
+// TestGate_ExternalToolSuspendsAtOnce pins the bridge latency contract: an
+// external_tool_call can only be answered by the gateway caller, who learns
+// of the prompt from the tool_calls response that follows suspension, so no
+// in-memory answerer can ever exist and the hot wait is dead time before
+// every tool_calls response.
+func TestGate_ExternalToolSuspendsAtOnce(t *testing.T) {
+	g := NewGate(&config.Config{Agent: &config.AgentConfig{
+		ToolApprovalTimeoutSeconds: 60, PromptHotWaitSeconds: 6,
+	}}, nil, nil)
+	started := time.Now()
+	answer, err := g.RequestExternalToolCallAndWait(context.Background(), ExternalToolRequest{
+		TenantID: 1, SessionID: "s1", AssistantMessageID: "m1", EventBus: event.NewEventBus(),
+		Request: types.ExternalToolCallPromptRequest{Calls: []types.ExternalToolCallSpec{{
+			CallID: "call-1", Name: "read_file", WireName: "read_file", Arguments: `{}`,
+		}}},
+		Snapshot: []byte(`{"version":1}`), SnapshotVersion: 1,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, answer.Suspended)
+	require.Less(t, time.Since(started), 5*time.Second,
+		"a suspension with no possible in-memory answerer must not wait out the hot wait")
+}
+
 func TestGate_ResolveSuspendedThenResumeDecision(t *testing.T) {
 	bus := event.NewEventBus()
 	g := NewGate(&config.Config{Agent: &config.AgentConfig{
