@@ -236,6 +236,40 @@ func TestChatCompletionsBridgeResumeWithoutBroker(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "bridge_unavailable")
 }
 
+// TestChatCompletionsSuspensionMarksAwaitingInput pins the settle contract of
+// the bridge: the suspended assistant row must carry run_state=awaiting_input,
+// which the resume path's settle loop polls for (awaitBridgeSettled). The web
+// stream handler sets the same marker on its suspension event; without it on
+// the gateway paths every follow-up waits out the settle timeout and dies
+// with 409 run_not_settled.
+func TestChatCompletionsSuspensionMarksAwaitingInput(t *testing.T) {
+	for _, stream := range []string{"false", "true"} {
+		t.Run("stream="+stream, func(t *testing.T) {
+			body := `{"model":"agt-1","stream":` + stream + `,` +
+				`"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}],` +
+				`"messages":[{"role":"user","content":"read it"}]}`
+			fakes := completionsFakes{
+				agents:   &fakeAgentService{agents: []*types.CustomAgent{gatewayAgentWithPolicy("agt-1", "")}},
+				sessions: &fakeGatewaySessions{script: bridgeScript},
+				messages: &fakeGatewayMessages{},
+			}
+			rec := serveCompletions(t, fakes, body, "")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+			fakes.messages.mu.Lock()
+			runState := ""
+			for _, m := range fakes.messages.updated {
+				if m.Role == "assistant" {
+					runState = m.RunState
+				}
+			}
+			fakes.messages.mu.Unlock()
+			assert.Equal(t, types.MessageRunStateAwaitingInput, runState,
+				"the suspended assistant row must carry the marker the resume settle loop waits for")
+		})
+	}
+}
+
 func TestAnthropicMessagesSuspendsAsToolUse(t *testing.T) {
 	svc := &fakeAgentService{agents: []*types.CustomAgent{gatewayAgentWithPolicy("agt-1", "")}}
 	body := `{"model":"agt-1","max_tokens":64,` +
