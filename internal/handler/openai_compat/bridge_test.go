@@ -424,6 +424,13 @@ func TestChatCompletionsBridgeResumeEndToEnd(t *testing.T) {
 	assert.Equal(t, "assistant-1", fakesMsg.ID)
 	assert.True(t, fakesMsg.IsCompleted)
 
+	// The consumed run state was dropped, so the reaper cannot misread the
+	// completed run as a dead replica and fail the answered prompt with
+	// ReasonResumeStopped after the lease lapses.
+	left, err := broker.Suspensions().Get(ctx, "assistant-1")
+	require.NoError(t, err)
+	assert.Nil(t, left)
+
 	// The QA request carried the resume payload and frozen client tools.
 	require.NotEmpty(t, sessions.qaRequests)
 	qa := sessions.qaRequests[len(sessions.qaRequests)-1]
@@ -534,6 +541,81 @@ func TestChatCompletionsBridgeResumeWithReplayedHistory(t *testing.T) {
 	still, err := broker.Store().Get(ctx, "p-old")
 	require.NoError(t, err)
 	assert.Equal(t, types.AgentPromptAnswered, still.Status)
+}
+
+// TestChatCompletionsBridgeFollowUpTurnAfterAnsweredBatch proves a follow-up
+// that replays answered tool history and asks the next question runs as an
+// ordinary turn. After a completed exchange every later request in the
+// thread still carries the earlier gateway call IDs as context; routing it
+// to the resume path rejects the whole conversation with 409
+// already_answered.
+func TestChatCompletionsBridgeFollowUpTurnAfterAnsweredBatch(t *testing.T) {
+	ctx := context.Background()
+	tenant := uint64(42)
+	broker := hitl.NewBroker(nil, nil)
+	broker.RegisterKind(types.AgentPromptKindExternalToolCall, types.ValidateExternalToolCallResponse)
+
+	// The exchange already completed: the batch was answered and nothing is
+	// waiting on results anymore.
+	now := time.Now()
+	expiry := now.Add(time.Hour)
+	promptReq, err := json.Marshal(types.ExternalToolCallPromptRequest{Calls: []types.ExternalToolCallSpec{{
+		CallID: "call-b", Name: "read_file", WireName: "read_file", Arguments: `{"path":"/a"}`,
+	}}})
+	require.NoError(t, err)
+	prompt := &types.AgentPrompt{
+		ID: "p-ext", TenantID: tenant, SessionID: "sess-x", AssistantMessageID: "assistant-1",
+		Kind: types.AgentPromptKindExternalToolCall, Suspendable: true,
+		Request: promptReq, Status: types.AgentPromptAnswered, ExpiresAt: &expiry,
+		Response: types.JSON(`{"results":[{"call_id":"call-b","content":"file body"}]}`),
+	}
+	require.NoError(t, broker.Store().Create(ctx, prompt))
+
+	sessions := &fakeGatewaySessions{script: answerScript}
+	sessions.existing = &types.Session{
+		ID: "sess-x", TenantID: tenant, Kind: types.SessionKindGateway,
+		LastRequestState: &types.SessionLastRequestState{AgentID: "agt-1"},
+	}
+	messages := &fakeGatewayMessages{}
+	agents := &fakeAgentService{agents: []*types.CustomAgent{gatewayAgentWithPolicy("agt-1", "")}}
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	handler := NewGatewayHandler(agents, sessions, messages, nil, nil, nil, nil, broker, testGatewayCfg)
+	router.POST("/v1/chat/completions", func(c *gin.Context) {
+		c.Request = c.Request.WithContext(
+			context.WithValue(c.Request.Context(), types.TenantIDContextKey, tenant))
+		c.Next()
+	}, handler.ChatCompletions)
+
+	// The caller replays the answered round as history and asks the next
+	// question — not a result submission.
+	wire := encodeBridgeCallID(toolBridgeKey(handler.gateway), "p-ext", "call-b", &expiry, now)
+	body := `{"model":"agt-1","stream":false,` +
+		`"messages":[{"role":"user","content":"read it"},` +
+		`{"role":"tool","tool_call_id":"` + wire + `","content":"file body"},` +
+		`{"role":"assistant","content":"文件内容是……"},` +
+		`{"role":"user","content":"总结一下"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var resp ChatCompletionResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.NotEmpty(t, resp.Choices)
+	assert.Equal(t, FinishStop, resp.Choices[0].FinishReason)
+	assert.Contains(t, resp.Choices[0].Message.Content, "答案")
+
+	// The next question went through the ordinary turn, not a resume of the
+	// old snapshot.
+	require.NotEmpty(t, sessions.qaRequests)
+	qa := sessions.qaRequests[len(sessions.qaRequests)-1]
+	assert.Equal(t, "总结一下", qa.Query)
+	assert.Nil(t, qa.Resume)
+	resolved, err := broker.Store().Get(ctx, "p-ext")
+	require.NoError(t, err)
+	assert.Equal(t, types.AgentPromptAnswered, resolved.Status)
 }
 
 // TestChatCompletionsBridgeResumeWrongAgent proves the suspended run can only
