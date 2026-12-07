@@ -405,6 +405,109 @@ func TestChatCompletionsBridgeResumeEndToEnd(t *testing.T) {
 	assert.Equal(t, "read_file", qa.ClientTools[0].Name)
 }
 
+// TestChatCompletionsBridgeResumeWithReplayedHistory serves the shape a real
+// OpenAI harness sends: every earlier round's tool results ride along as
+// conversation history, and only the trailing batch answers the current
+// suspension. The first batch is already answered; replaying it must not
+// trip the multi-batch guard.
+func TestChatCompletionsBridgeResumeWithReplayedHistory(t *testing.T) {
+	ctx := context.Background()
+	tenant := uint64(42)
+	broker := hitl.NewBroker(nil, nil)
+	broker.RegisterKind(types.AgentPromptKindExternalToolCall, types.ValidateExternalToolCallResponse)
+
+	now := time.Now()
+	expiry := now.Add(time.Hour)
+	oldReq, err := json.Marshal(types.ExternalToolCallPromptRequest{Calls: []types.ExternalToolCallSpec{{
+		CallID: "call-a", Name: "read_file", WireName: "read_file", Arguments: `{"path":"/old"}`,
+	}}})
+	require.NoError(t, err)
+	old := &types.AgentPrompt{
+		ID: "p-old", TenantID: tenant, SessionID: "sess-x", AssistantMessageID: "assistant-1",
+		Kind: types.AgentPromptKindExternalToolCall, Suspendable: true,
+		Request: oldReq, Status: types.AgentPromptAnswered, ExpiresAt: &expiry,
+	}
+	require.NoError(t, broker.Store().Create(ctx, old))
+
+	promptReq, err := json.Marshal(types.ExternalToolCallPromptRequest{Calls: []types.ExternalToolCallSpec{{
+		CallID: "call-b", Name: "read_file", WireName: "read_file", Arguments: `{"path":"/a"}`,
+	}}})
+	require.NoError(t, err)
+	prompt := &types.AgentPrompt{
+		ID: "p-ext", TenantID: tenant, SessionID: "sess-x", AssistantMessageID: "assistant-1",
+		Kind: types.AgentPromptKindExternalToolCall, Suspendable: true,
+		Request: promptReq, Status: types.AgentPromptSuspended, ExpiresAt: &expiry,
+	}
+	require.NoError(t, broker.Store().Create(ctx, prompt))
+
+	rreq := types.ResumableAgentRequest{
+		Query: "read it",
+		ClientTools: []types.ClientToolSpec{{
+			Name: "read_file", Description: "Reads a file",
+			Parameters: json.RawMessage(`{"type":"object"}`),
+		}},
+	}
+	rreqJSON, err := json.Marshal(rreq)
+	require.NoError(t, err)
+	snapshot, err := json.Marshal(agent.RunSnapshot{
+		Version: agent.RunSnapshotVersion, Request: rreqJSON, Query: "read it",
+	})
+	require.NoError(t, err)
+	require.NoError(t, broker.Suspensions().Save(ctx, &types.AgentRunSuspension{
+		AssistantMessageID: "assistant-1", TenantID: tenant, SessionID: "sess-x",
+		PromptID: "p-ext", SnapshotVersion: agent.RunSnapshotVersion, Snapshot: snapshot,
+	}))
+
+	sessions := &fakeGatewaySessions{script: answerScript}
+	sessions.existing = &types.Session{
+		ID: "sess-x", TenantID: tenant, Kind: types.SessionKindGateway,
+		LastRequestState: &types.SessionLastRequestState{AgentID: "agt-1"},
+	}
+	messages := &fakeGatewayMessages{}
+	openAssistant := &types.Message{
+		ID: "assistant-1", SessionID: "sess-x", Role: "assistant",
+		RunState: types.MessageRunStateAwaitingInput,
+	}
+	messages.created = append(messages.created, openAssistant)
+
+	agents := &fakeAgentService{agents: []*types.CustomAgent{gatewayAgentWithPolicy("agt-1", "")}}
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	handler := NewGatewayHandler(agents, sessions, messages, nil, nil, nil, nil, broker, testGatewayCfg)
+	router.POST("/v1/chat/completions", func(c *gin.Context) {
+		c.Request = c.Request.WithContext(
+			context.WithValue(c.Request.Context(), types.TenantIDContextKey, tenant))
+		c.Next()
+	}, handler.ChatCompletions)
+
+	wireOld := encodeBridgeCallID(toolBridgeKey(handler.gateway), "p-old", "call-a", &expiry, now)
+	wireNew := encodeBridgeCallID(toolBridgeKey(handler.gateway), "p-ext", "call-b", &expiry, now)
+	body := `{"model":"agt-1","stream":false,` +
+		`"messages":[{"role":"user","content":"read it"},` +
+		`{"role":"tool","tool_call_id":"` + wireOld + `","content":"old body"},` +
+		`{"role":"tool","tool_call_id":"` + wireNew + `","content":"file body"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var resp ChatCompletionResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.NotEmpty(t, resp.Choices)
+	assert.Equal(t, FinishStop, resp.Choices[0].FinishReason)
+	assert.Contains(t, resp.Choices[0].Message.Content, "答案")
+
+	// The trailing batch was answered; the replayed one stayed untouched.
+	resolved, err := broker.Store().Get(ctx, "p-ext")
+	require.NoError(t, err)
+	assert.Equal(t, types.AgentPromptAnswered, resolved.Status)
+	assert.Contains(t, string(resolved.Response), "file body")
+	still, err := broker.Store().Get(ctx, "p-old")
+	require.NoError(t, err)
+	assert.Equal(t, types.AgentPromptAnswered, still.Status)
+}
+
 // TestChatCompletionsBridgeResumeWrongAgent proves the suspended run can only
 // be resumed by the same model: a different published agent gets 409.
 func TestChatCompletionsBridgeResumeWrongAgent(t *testing.T) {
