@@ -588,24 +588,26 @@ func TestChatCompletionsBridgeFollowUpTurnAfterAnsweredBatch(t *testing.T) {
 	}, handler.ChatCompletions)
 
 	// The caller replays the answered round as history and asks the next
-	// question — not a result submission.
+	// question — not a result submission. Streamed, on a continued thread,
+	// like a real harness follow-up.
 	wire := encodeBridgeCallID(toolBridgeKey(handler.gateway), "p-ext", "call-b", &expiry, now)
-	body := `{"model":"agt-1","stream":false,` +
+	body := `{"model":"agt-1","stream":true,` +
 		`"messages":[{"role":"user","content":"read it"},` +
 		`{"role":"tool","tool_call_id":"` + wire + `","content":"file body"},` +
 		`{"role":"assistant","content":"文件内容是……"},` +
 		`{"role":"user","content":"总结一下"}]}`
+	sessions.thread = sessions.existing
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
-	var resp ChatCompletionResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	require.NotEmpty(t, resp.Choices)
-	assert.Equal(t, FinishStop, resp.Choices[0].FinishReason)
-	assert.Contains(t, resp.Choices[0].Message.Content, "答案")
+	// Streamed follow-up: content deltas plus a stop finish_reason must all
+	// be present — an empty 200 body would be the silent-return regression.
+	stream := string(rec.Body.Bytes())
+	assert.Contains(t, stream, `"finish_reason":"stop"`)
+	assert.Contains(t, stream, `"content":"答案"`)
 
 	// The next question went through the ordinary turn, not a resume of the
 	// old snapshot: the query is the rendered turn and no resume payload is
