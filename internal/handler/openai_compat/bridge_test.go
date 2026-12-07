@@ -608,10 +608,11 @@ func TestChatCompletionsBridgeFollowUpTurnAfterAnsweredBatch(t *testing.T) {
 	assert.Contains(t, resp.Choices[0].Message.Content, "答案")
 
 	// The next question went through the ordinary turn, not a resume of the
-	// old snapshot.
+	// old snapshot: the query is the rendered turn and no resume payload is
+	// attached.
 	require.NotEmpty(t, sessions.qaRequests)
 	qa := sessions.qaRequests[len(sessions.qaRequests)-1]
-	assert.Equal(t, "总结一下", qa.Query)
+	assert.Contains(t, qa.Query, "总结一下")
 	assert.Nil(t, qa.Resume)
 	resolved, err := broker.Store().Get(ctx, "p-ext")
 	require.NoError(t, err)

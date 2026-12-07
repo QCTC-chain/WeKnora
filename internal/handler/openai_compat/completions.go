@@ -150,8 +150,12 @@ func (h *GatewayHandler) handleCompletions(c *gin.Context, proto string) {
 		clientTools = nil
 	}
 	if bridgeEnabled && hasBridgeToolMessages(req.Messages) {
-		h.resumeToolBridge(c, proto, tenantID, agent, req, started)
-		return
+		if h.resumeToolBridge(c, proto, tenantID, agent, req, started) {
+			return
+		}
+		// Not a result submission: the thread's next turn replaying answered
+		// tool history. Fall through to the ordinary turn, which textualizes
+		// the tool traffic as history context.
 	}
 
 	// store=false (OpenAI semantics, docs design §3): the caller opts the

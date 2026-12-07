@@ -56,18 +56,21 @@ func hasBridgeToolMessages(msgs []ChatMessage) bool {
 }
 
 // resumeToolBridge answers the suspended prompt with the request's tool
-// results and runs the resumed turn to completion (stream or aggregate).
+// results and runs the resumed turn to completion (stream or aggregate). It
+// returns false when the request is not a result submission — the thread's
+// next turn replaying answered tool history — so the caller runs it as an
+// ordinary turn.
 func (h *GatewayHandler) resumeToolBridge(
 	c *gin.Context, proto string, tenantID uint64, agent *types.CustomAgent,
 	req *ChatCompletionRequest, started time.Time,
-) {
+) bool {
 	ctx := c.Request.Context()
 	now := time.Now()
 
 	if h.toolBridge == nil {
 		writeProtoError(c, proto, http.StatusServiceUnavailable, "bridge_unavailable",
 			"Tool-result resume is unavailable on this instance")
-		return
+		return true
 	}
 
 	// 1. Decode the tool results in message order. History rounds replay
@@ -75,7 +78,7 @@ func (h *GatewayHandler) resumeToolBridge(
 	results, err := decodeBridgeResults(toolBridgeKey(h.gateway), req.Messages, now)
 	if err != nil {
 		writeProtoParam(c, proto, http.StatusBadRequest, "messages", err.Error())
-		return
+		return true
 	}
 	promptID := ""
 	wireResults := bridgeResultMap{}
@@ -94,12 +97,22 @@ func (h *GatewayHandler) resumeToolBridge(
 	if err != nil || prompt == nil || prompt.TenantID != tenantID {
 		writeProtoError(c, proto, http.StatusNotFound, "tool_call_not_found",
 			"The tool call this result answers no longer exists")
-		return
+		return true
 	}
 	if prompt.Kind != types.AgentPromptKindExternalToolCall {
 		writeProtoError(c, proto, http.StatusConflict, "tool_call_kind",
 			"The referenced prompt is not a client tool call")
-		return
+		return true
+	}
+
+	// 3b. A follow-up whose trailing batch is no longer suspended is not a
+	// result submission when the messages continue past it: the caller is
+	// replaying answered tool history and asking the next question. Run it
+	// as an ordinary turn. A submission that ends with the results still
+	// falls through to Resolve, which answers it with the per-status
+	// conflict it always gave (already_answered and friends).
+	if prompt.Status != types.AgentPromptSuspended && bridgeFollowedByTurn(req.Messages) {
+		return false
 	}
 
 	// 4. The session the run suspended on is authoritative; the model in the
@@ -108,17 +121,17 @@ func (h *GatewayHandler) resumeToolBridge(
 	if err != nil || session == nil || session.TenantID != tenantID {
 		writeProtoError(c, proto, http.StatusNotFound, "session_not_found",
 			"The session behind this tool call no longer exists")
-		return
+		return true
 	}
 	if session.Kind != types.SessionKindGateway {
 		writeProtoError(c, proto, http.StatusConflict, "session_kind",
 			"Tool results can only resume model-gateway sessions")
-		return
+		return true
 	}
 	if session.LastRequestState == nil || session.LastRequestState.AgentID != agent.ID {
 		writeProtoError(c, proto, http.StatusConflict, "model_mismatch",
 			"The tool call was raised by a different model; results must go back to the same model")
-		return
+		return true
 	}
 
 	// 5. Answer completeness: exactly one result per requested call.
@@ -126,7 +139,7 @@ func (h *GatewayHandler) resumeToolBridge(
 	if err := json.Unmarshal(prompt.Request, &promptReq); err != nil {
 		writeProtoError(c, proto, http.StatusInternalServerError, "internal_error",
 			"The suspended tool-call batch is unreadable")
-		return
+		return true
 	}
 	response := types.ExternalToolCallPromptResponse{
 		Results: make([]types.ExternalToolCallResult, 0, len(promptReq.Calls)),
@@ -148,13 +161,13 @@ func (h *GatewayHandler) resumeToolBridge(
 		writeProtoParam(c, proto, http.StatusBadRequest, "messages",
 			fmt.Sprintf("missing results for %d tool call(s): %s",
 				len(missing), strings.Join(missing, ", ")))
-		return
+		return true
 	}
 	responseJSON, err := json.Marshal(response)
 	if err != nil {
 		writeProtoError(c, proto, http.StatusInternalServerError, "internal_error",
 			"Failed to encode the tool results")
-		return
+		return true
 	}
 
 	// 6. Serialize: per-key slot, then the session turn lock.
@@ -163,7 +176,7 @@ func (h *GatewayHandler) resumeToolBridge(
 		gatewayMetrics.observeConcurrencyLimited()
 		writeProtoError(c, proto, http.StatusTooManyRequests, "concurrency_limit",
 			"Too many concurrent requests for this API key; retry after the running requests finish")
-		return
+		return true
 	}
 	defer release()
 	// Same bounded turn-wait as the ordinary path: the tool-results
@@ -173,7 +186,7 @@ func (h *GatewayHandler) resumeToolBridge(
 		c.Header("Retry-After", "5")
 		writeProtoError(c, proto, http.StatusConflict, "session_busy",
 			"A turn is already running in session "+session.ID+"; retry after it finishes")
-		return
+		return true
 	}
 	defer h.turnLocks.release(session.ID)
 
@@ -186,12 +199,12 @@ func (h *GatewayHandler) resumeToolBridge(
 	})
 	if err != nil {
 		h.writeResolveError(c, proto, err)
-		return
+		return true
 	}
 	if !resolution.Resume {
 		writeProtoError(c, proto, http.StatusConflict, "prompt_not_suspended",
 			"The tool call is no longer waiting on results")
-		return
+		return true
 	}
 	prompt = resolution.Prompt
 	stopLease := h.toolBridge.KeepLease(ctx, prompt.ID, prompt.OwnerInstance)
@@ -203,26 +216,26 @@ func (h *GatewayHandler) resumeToolBridge(
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{"prompt_id": prompt.ID})
 		writeProtoError(c, proto, http.StatusConflict, "run_not_settled",
 			"The suspended run did not settle in time; retry shortly")
-		return
+		return true
 	}
 	state, err := h.toolBridge.Suspensions().Get(ctx, prompt.AssistantMessageID)
 	if err != nil || state == nil || state.PromptID != prompt.ID {
 		writeProtoError(c, proto, http.StatusConflict, "run_state_missing",
 			"No suspended run state was saved for this tool call")
-		return
+		return true
 	}
 	snapshot, err := h.restoreBridgeUserMessages(ctx, prompt.SessionID, state.Snapshot)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{"prompt_id": prompt.ID})
 		writeProtoError(c, proto, http.StatusInternalServerError, "internal_error",
 			"Failed to restore the suspended run state")
-		return
+		return true
 	}
 	var rreq types.ResumableAgentRequest
 	if err := agentrun.DecodeResumableRequest(snapshot, &rreq); err != nil {
 		writeProtoError(c, proto, http.StatusConflict, "run_state_invalid",
 			"The suspended run state cannot be restored: "+err.Error())
-		return
+		return true
 	}
 
 	// 9. Reopen the assistant message for the resumed run.
@@ -230,12 +243,12 @@ func (h *GatewayHandler) resumeToolBridge(
 	if err != nil || msg == nil {
 		writeProtoError(c, proto, http.StatusConflict, "message_missing",
 			"The suspended assistant message no longer exists")
-		return
+		return true
 	}
 	if msg.IsCompleted || msg.RunState != types.MessageRunStateAwaitingInput {
 		writeProtoError(c, proto, http.StatusConflict, "message_not_awaiting",
 			"The suspended run is not waiting for input anymore")
-		return
+		return true
 	}
 	msg.RunState = ""
 	msg.UpdatedAt = time.Now()
@@ -243,7 +256,7 @@ func (h *GatewayHandler) resumeToolBridge(
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{"message_id": msg.ID})
 		writeProtoError(c, proto, http.StatusInternalServerError, "internal_error",
 			"Failed to reopen the suspended run")
-		return
+		return true
 	}
 
 	// 10. Client tools for the resumed run: the resuming request may
@@ -251,7 +264,7 @@ func (h *GatewayHandler) resumeToolBridge(
 	clientTools, toolErr := validateClientTools(req.Tools)
 	if toolErr != nil {
 		writeProtoParam(c, proto, http.StatusBadRequest, "tools", toolErr.Error())
-		return
+		return true
 	}
 	if agent.Config.GatewayToolPolicy == "none" {
 		clientTools = nil
@@ -329,7 +342,7 @@ func (h *GatewayHandler) resumeToolBridge(
 			h.auditGatewayTurn(ctx, auditBase)
 			writeProtoError(c, proto, http.StatusInternalServerError, "internal_error",
 				"Agent run failed: "+outcome.err.Error())
-			return
+			return true
 		}
 		endReason = timeoutEndReason(outcome.timedOut)
 		usage = outcome.usage
@@ -365,6 +378,42 @@ func (h *GatewayHandler) resumeToolBridge(
 		auditBase.StatusCode = http.StatusRequestTimeout
 	}
 	h.auditGatewayTurn(ctx, auditBase)
+	// The resumed run finished its turn. Drop the run state it consumed so
+	// the reaper cannot misread the completed run as a dead replica after
+	// the lease lapses; a run that suspended again saved state for its new
+	// prompt, which is kept.
+	h.finishBridgeResume(ctx, prompt)
+	return true
+}
+
+// finishBridgeResume deletes the suspension row the resumed turn consumed.
+func (h *GatewayHandler) finishBridgeResume(ctx context.Context, prompt *types.AgentPrompt) {
+	cur, err := h.toolBridge.Suspensions().Get(ctx, prompt.AssistantMessageID)
+	if err != nil || cur == nil || cur.PromptID != prompt.ID {
+		return
+	}
+	if err := h.toolBridge.Suspensions().Delete(ctx, prompt.AssistantMessageID, prompt.ID); err != nil {
+		logger.Warnf(ctx, "drop run state of message %s: %v", prompt.AssistantMessageID, err)
+	}
+}
+
+// bridgeFollowedByTurn reports whether the messages continue past the
+// trailing gateway tool batch: any non-tool message after the last gateway
+// call ID means the caller replays answered tool history and asks the next
+// question instead of submitting results.
+func bridgeFollowedByTurn(msgs []ChatMessage) bool {
+	last := -1
+	for i, msg := range msgs {
+		if msg.Role == "tool" && strings.HasPrefix(msg.ToolCallID, bridgeCallIDPrefix) {
+			last = i
+		}
+	}
+	for _, msg := range msgs[last+1:] {
+		if msg.Role != "tool" {
+			return true
+		}
+	}
+	return false
 }
 
 // writeResolveError maps broker resolve failures to protocol errors.
