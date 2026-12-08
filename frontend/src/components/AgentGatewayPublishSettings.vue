@@ -80,8 +80,14 @@
             <div>
               <div class="gateway-exec-label">{{ $t('agentEditor.gateway.executionMultiTurnLabel') }}</div>
               <div class="gateway-publish-row-desc">{{ $t('agentEditor.gateway.executionMultiTurnDesc') }}</div>
+              <div
+                v-if="multiTurnLocked" class="gateway-publish-row-desc gateway-multi-turn-locked"
+              >{{ $t('agentEditor.gateway.executionMultiTurnLocked') }}</div>
             </div>
-            <t-switch v-model="execForm.multi_turn_enabled" :disabled="submitting" @change="markExecDirty" />
+            <t-switch
+              v-model="execForm.multi_turn_enabled" :disabled="submitting || multiTurnLocked"
+              @change="markExecDirty"
+            />
           </div>
         </div>
 
@@ -231,11 +237,20 @@ function executionPatchAccepted(
   return true
 }
 
+// 与智能体编辑器一致：Agent（smart-reasoning）模式服务端强制多轮对话开启
+// （internal/types/custom_agent.go 的 EnsureDefaults），开关只读并展示
+// 无状态调用的替代方案。
+const multiTurnLocked = computed(
+  () => props.agent?.config?.agent_mode === 'smart-reasoning',
+)
+
 function hydrateExec(agent?: CustomAgent | null) {
   const cfg = agent?.config
   execForm.value.allowed_tools = cfg?.allowed_tools == null ? null : [...cfg.allowed_tools]
   execForm.value.max_iterations = cfg?.max_iterations ?? 10
-  execForm.value.multi_turn_enabled = !!cfg?.multi_turn_enabled
+  // 锁定模式下直接钉 true：发 false 会被服务端回退成 true，
+  // 触发「执行参数未保存」校验错误。
+  execForm.value.multi_turn_enabled = multiTurnLocked.value || !!cfg?.multi_turn_enabled
   execDirty.value = false
 }
 
@@ -502,6 +517,11 @@ async function handleSave() {
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
+}
+
+.gateway-multi-turn-locked {
+  margin-top: 4px;
+  color: var(--td-text-color-placeholder);
 }
 
 .gateway-exec-field-head {

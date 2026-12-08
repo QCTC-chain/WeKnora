@@ -767,6 +767,7 @@ export default {
       executionIterationsWarning: '目前僅 1 輪：模型發起工具調用後沒有輪次整合結果，建議調高。',
       executionMultiTurnLabel: '多輪對話',
       executionMultiTurnDesc: '將較早輪次保留進對話上下文（對閘道續輪會話生效）。',
+      executionMultiTurnLocked: '智能體（smart-reasoning）模式固定開啟多輪對話，無法關閉。需要無狀態調用時，請在請求中使用 X-WeKnora-Session-ID: new 標頭或 store: false 參數。',
       executionConfigSaved: '執行參數已更新並重新發布',
       executionPatchIgnored: '服務端未保存執行參數（服務端版本可能過舊，不支援這兩個欄位）。請更新 WeKnora 服務端後重試。',
     },

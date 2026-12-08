@@ -2024,6 +2024,7 @@ export default {
       executionIterationsWarning: 'Only 1 round: no round remains to synthesize tool results into an answer; consider raising it.',
       executionMultiTurnLabel: 'Multi-turn',
       executionMultiTurnDesc: 'Keep earlier turns in the conversation context (applies to gateway continuation sessions).',
+      executionMultiTurnLocked: 'Smart-reasoning agents always keep multi-turn on; it cannot be disabled. For stateless calls, send X-WeKnora-Session-ID: new or store: false with each request.',
       executionConfigSaved: 'Execution parameters updated and re-published',
       executionPatchIgnored: 'The server did not save the execution parameters (it may be an older build without support for these fields). Update the WeKnora server and retry.',
     },

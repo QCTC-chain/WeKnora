@@ -2024,6 +2024,7 @@ export default {
       executionIterationsWarning: '現在1ラウンドのみ：ツール結果を答えにまとめるラウンドが残りません。引き上げを推奨します。',
       executionMultiTurnLabel: 'マルチターン',
       executionMultiTurnDesc: '以前のターンを会話コンテキストに保持します（ゲートウェイの継続セッションに適用）。',
+      executionMultiTurnLocked: 'スマート推論モードではマルチターンが常に有効で、無効化できません。ステートレスに呼び出すには、リクエストごとに X-WeKnora-Session-ID: new ヘッダーまたは store: false を使用してください。',
       executionConfigSaved: '実行パラメータを更新して再公開しました',
       executionPatchIgnored: 'サーバーは実行パラメータを保存しませんでした（バージョンが古く、このフィールドに対応していない可能性があります）。WeKnora サーバーを更新して再試行してください。',
     },

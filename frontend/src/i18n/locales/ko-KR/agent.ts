@@ -767,6 +767,7 @@ export default {
       executionIterationsWarning: '현재 1라운드뿐입니다: 도구 결과를 답변으로 종합할 라운드가 남지 않으니 늘리세요.',
       executionMultiTurnLabel: '멀티턴',
       executionMultiTurnDesc: '이전 턴을 대화 컨텍스트에 유지합니다(게이트웨이 연속 세션에 적용).',
+      executionMultiTurnLocked: '스마트 추론 모드에서는 멀티턴이 항상 활성화되며 비활성화할 수 없습니다. 상태 비저장 호출이 필요하면 요청마다 X-WeKnora-Session-ID: new 헤더 또는 store: false를 사용하세요.',
       executionConfigSaved: '실행 파라미터가 업데이트되고 다시 게시되었습니다',
       executionPatchIgnored: '서버가 실행 파라미터를 저장하지 않았습니다(서버 버전이 오래되어 해당 필드를 지원하지 않을 수 있습니다). WeKnora 서버를 업데이트한 후 다시 시도하세요.',
     },
