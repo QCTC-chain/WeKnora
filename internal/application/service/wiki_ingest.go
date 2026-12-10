@@ -52,14 +52,6 @@ const (
 	// reduce locks (withSlugLock). Lite mode still serializes per KB via the
 	// in-process liteLocks map.
 	//
-	// wikiClaimStaleAfter is how long a claimed-but-undrained ingest row
-	// waits before another worker may re-claim it. It MUST exceed the asynq
-	// task Timeout for wiki:ingest (60m) so a still-running batch's rows are
-	// never stolen mid-flight — only genuinely crashed/abandoned claims are
-	// recovered. This preserves the pre-claim crash behaviour where a dead
-	// batch's undeleted rows were simply re-peeked by the next trigger.
-	wikiClaimStaleAfter = 90 * time.Minute
-
 	// wikiSlugLockPrefix guards read-modify-write on a single shared wiki
 	// page (entity/concept/summary/index) so two concurrent batches for the
 	// same KB can't lost-update the same slug. Key: wiki:slug:{kbID}:{slug}.
@@ -318,6 +310,51 @@ return 0
 	// task context has been cancelled or hit its timeout.
 	wikiIngestCleanupTimeout = 10 * time.Second
 )
+
+// WikiIngestTaskTimeout returns the asynq task timeout for wiki:ingest
+// batch tasks. Default 60 minutes. Override with the env var
+// WEKNORA_WIKI_INGEST_TASK_TIMEOUT (a Go duration string, e.g. "3h");
+// values of one minute or less are rejected. A batch that does not finish
+// before this deadline is interrupted and its unfinished documents are
+// re-queued, so a timeout that is short relative to the actual work (large
+// documents, slow or rate-limited models) makes one document produce a
+// chain of postprocess.wiki spans instead of a single clean run.
+func WikiIngestTaskTimeout() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("WEKNORA_WIKI_INGEST_TASK_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > time.Minute {
+			return d
+		}
+		logger.Warnf(context.Background(),
+			"wiki ingest: ignoring invalid WEKNORA_WIKI_INGEST_TASK_TIMEOUT=%q (want a duration > 1m)", v)
+	}
+	return 60 * time.Minute
+}
+
+// WikiFinalizeTaskTimeout returns the asynq task timeout for the
+// wiki:finalize task (index rebuild, cross-link cleanup, folder pruning).
+// Default 30 minutes. Override with the env var
+// WEKNORA_WIKI_FINALIZE_TASK_TIMEOUT (a Go duration string, e.g. "1h");
+// values of one minute or less are rejected.
+func WikiFinalizeTaskTimeout() time.Duration {
+	if v := strings.TrimSpace(os.Getenv("WEKNORA_WIKI_FINALIZE_TASK_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > time.Minute {
+			return d
+		}
+		logger.Warnf(context.Background(),
+			"wiki finalize: ignoring invalid WEKNORA_WIKI_FINALIZE_TASK_TIMEOUT=%q (want a duration > 1m)", v)
+	}
+	return 30 * time.Minute
+}
+
+// wikiClaimStaleAfter is how long a claimed-but-undrained ingest row
+// waits before another worker may re-claim it. It MUST exceed the asynq
+// task Timeout for wiki:ingest so a still-running batch's rows are never
+// stolen mid-flight — only genuinely crashed/abandoned claims are
+// recovered. This preserves the pre-claim crash behaviour where a dead
+// batch's undeleted rows were simply re-peeked by the next trigger.
+// Derived from WikiIngestTaskTimeout (30-minute margin) so raising the
+// timeout via env can't break the invariant.
+var wikiClaimStaleAfter = WikiIngestTaskTimeout() + 30*time.Minute
 
 // wikiFinalizeChange is a doc-level add/remove entry for the index-intro
 // change description, persisted as a finalize-lane row payload.
@@ -677,7 +714,7 @@ func enqueueWikiIngestTrigger(
 	t := asynq.NewTask(types.TypeWikiIngest, triggerBytes,
 		asynq.Queue(types.QueueWiki),
 		asynq.MaxRetry(wikiIngestMaxRetry),
-		asynq.Timeout(60*time.Minute),
+		asynq.Timeout(WikiIngestTaskTimeout()),
 		asynq.ProcessIn(wikiIngestDelay),
 	)
 	if _, err := task.Enqueue(t); err != nil {
@@ -748,7 +785,7 @@ func enqueueWikiRetract(
 	t := asynq.NewTask(types.TypeWikiIngest, triggerBytes,
 		asynq.Queue(types.QueueWiki),
 		asynq.MaxRetry(wikiIngestMaxRetry),
-		asynq.Timeout(60*time.Minute),
+		asynq.Timeout(WikiIngestTaskTimeout()),
 		asynq.ProcessIn(5*time.Second), // Retract can trigger the batch quickly
 	)
 	if _, err := task.Enqueue(t); err != nil {
@@ -987,7 +1024,7 @@ func (s *wikiIngestService) scheduleFinalize(ctx context.Context, payload WikiIn
 	t := asynq.NewTask(types.TypeWikiFinalize, b,
 		asynq.Queue(types.QueueWiki),
 		asynq.MaxRetry(wikiIngestMaxRetry),
-		asynq.Timeout(30*time.Minute),
+		asynq.Timeout(WikiFinalizeTaskTimeout()),
 		asynq.ProcessIn(wikiFinalizeDelay),
 		asynq.TaskID("wiki-finalize-"+payload.KnowledgeBaseID),
 	)
@@ -1012,7 +1049,7 @@ func (s *wikiIngestService) scheduleFinalizeRetry(ctx context.Context, payload W
 	t := asynq.NewTask(types.TypeWikiFinalize, b,
 		asynq.Queue(types.QueueWiki),
 		asynq.MaxRetry(wikiIngestMaxRetry),
-		asynq.Timeout(30*time.Minute),
+		asynq.Timeout(WikiFinalizeTaskTimeout()),
 		asynq.ProcessIn(wikiFolderPruneRetryDelay),
 	)
 	if _, err := s.task.Enqueue(t); err != nil {
@@ -1259,7 +1296,7 @@ func (s *wikiIngestService) scheduleCappedRetry(ctx context.Context, payload Wik
 	t := asynq.NewTask(types.TypeWikiIngest, b,
 		asynq.Queue(types.QueueWiki),
 		asynq.MaxRetry(wikiIngestMaxRetry),
-		asynq.Timeout(60*time.Minute),
+		asynq.Timeout(WikiIngestTaskTimeout()),
 		asynq.ProcessIn(wikiInflightBackoff),
 		asynq.TaskID("wiki-ingest-capped-"+payload.KnowledgeBaseID),
 	)
@@ -1301,7 +1338,7 @@ func (s *wikiIngestService) scheduleStaleClaimRecheck(ctx context.Context, paylo
 	t := asynq.NewTask(types.TypeWikiIngest, b,
 		asynq.Queue(types.QueueWiki),
 		asynq.MaxRetry(wikiIngestMaxRetry),
-		asynq.Timeout(60*time.Minute),
+		asynq.Timeout(WikiIngestTaskTimeout()),
 		asynq.ProcessIn(wikiClaimStaleAfter+wikiFollowUpDelay),
 		asynq.TaskID("wiki-ingest-recheck-"+payload.KnowledgeBaseID),
 	)

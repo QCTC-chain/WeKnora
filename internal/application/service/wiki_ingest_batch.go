@@ -111,7 +111,7 @@ func (s *wikiIngestService) scheduleFollowUp(
 		opts := []asynq.Option{
 			asynq.Queue(types.QueueWiki),
 			asynq.MaxRetry(wikiIngestMaxRetry),
-			asynq.Timeout(60 * time.Minute),
+			asynq.Timeout(WikiIngestTaskTimeout()),
 			asynq.ProcessIn(delay),
 		}
 		if len(taskIDs) > 0 {

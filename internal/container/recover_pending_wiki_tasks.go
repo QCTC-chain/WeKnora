@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"time"
 
 	"github.com/Tencent/WeKnora/internal/application/service"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -96,10 +95,10 @@ func recoverPendingWikiTasks(db *gorm.DB, task interfaces.TaskEnqueuer) {
 		opts := []asynq.Option{
 			asynq.Queue(types.QueueWiki),
 			asynq.MaxRetry(10), // keep aligned with the wiki ingest retry policy
-			asynq.Timeout(60 * time.Minute),
+			asynq.Timeout(service.WikiIngestTaskTimeout()),
 		}
 		if scope.TaskType == types.TypeWikiFinalize {
-			opts[2] = asynq.Timeout(30 * time.Minute)
+			opts[2] = asynq.Timeout(service.WikiFinalizeTaskTimeout())
 			// Match scheduleFinalize so simultaneous replica startups collapse
 			// into the same per-KB finalize trigger.
 			opts = append(opts, asynq.TaskID("wiki-finalize-"+scope.ScopeID))

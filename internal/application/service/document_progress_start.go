@@ -97,7 +97,7 @@ func (s *DocumentProgressService) StartWiki(
 			candidate.TenantID, candidate.KnowledgeBaseID, candidate.ID, candidate.AnchorID)
 		digest := sha256.Sum256([]byte(identity))
 		task := asynq.NewTask(types.TypeWikiIngest, raw, asynq.Queue(types.QueueWiki),
-			asynq.MaxRetry(wikiIngestMaxRetry), asynq.Timeout(time.Hour))
+			asynq.MaxRetry(wikiIngestMaxRetry), asynq.Timeout(WikiIngestTaskTimeout()))
 		_, err = s.task.Enqueue(task, asynq.TaskID(fmt.Sprintf("wiki-start-%x", digest[:16])))
 		if errors.Is(err, asynq.ErrTaskIDConflict) || errors.Is(err, asynq.ErrDuplicateTask) {
 			result.AlreadyQueued++
