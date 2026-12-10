@@ -76,19 +76,6 @@
               :message="$t('agentEditor.gateway.executionIterationsWarning')" />
           </div>
 
-          <div class="gateway-exec-field gateway-exec-field--row">
-            <div>
-              <div class="gateway-exec-label">{{ $t('agentEditor.gateway.executionMultiTurnLabel') }}</div>
-              <div class="gateway-publish-row-desc">{{ $t('agentEditor.gateway.executionMultiTurnDesc') }}</div>
-              <div
-                v-if="multiTurnLocked" class="gateway-publish-row-desc gateway-multi-turn-locked"
-              >{{ $t('agentEditor.gateway.executionMultiTurnLocked') }}</div>
-            </div>
-            <t-switch
-              v-model="execForm.multi_turn_enabled" :disabled="submitting || multiTurnLocked"
-              @change="markExecDirty"
-            />
-          </div>
         </div>
 
         <!-- 调用范围 -->
@@ -511,17 +498,6 @@ async function handleSave() {
   gap: 8px;
   width: 100%;
   padding-top: 4px;
-}
-
-.gateway-exec-field--row {
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.gateway-multi-turn-locked {
-  margin-top: 4px;
-  color: var(--td-text-color-placeholder);
 }
 
 .gateway-exec-field-head {
