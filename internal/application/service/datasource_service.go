@@ -425,11 +425,16 @@ func (s *DataSourceService) ValidateConnection(ctx context.Context, dsID string)
 		return err
 	}
 
-	// Clear error if it was previously in error state
+	// Clear error if it was previously in error state and re-register its cron
+	// schedule (mirrors the sync-recovery path so peers restore scheduling too).
 	if ds.Status == types.DataSourceStatusError {
 		ds.Status = types.DataSourceStatusActive
 		ds.ErrorMessage = ""
-		_ = s.dsRepo.Update(ctx, ds)
+		if uerr := s.dsRepo.Update(ctx, ds); uerr == nil && s.scheduler != nil {
+			if serr := s.scheduler.AddOrUpdate(ds); serr != nil {
+				logger.Warnf(ctx, "failed to restore cron after connection validation for ds=%s: %v", ds.ID, serr)
+			}
+		}
 	}
 
 	return nil
@@ -549,12 +554,11 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 		syncLog.Status = types.SyncLogStatusFailed
 		syncLog.FinishedAt = timePtr(time.Now().UTC())
 		syncLog.ErrorMessage = err.Error()
-		_ = s.syncLogRepo.Update(ctx, syncLog)
-		if ds.Status != types.DataSourceStatusPaused {
-			ds.Status = types.DataSourceStatusError
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if saveErr := s.syncLogRepo.FinishUnqueuedSync(cleanupCtx, syncLog, ds); saveErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("record sync enqueue failure: %w", saveErr))
 		}
-		ds.ErrorMessage = fmt.Sprintf("Failed to enqueue sync: %v", err)
-		_ = s.dsRepo.Update(ctx, ds)
 		recordKBActivity(ctx, s.audit, ds.TenantID, ds.KnowledgeBaseID, types.AuditActionDataSourceSyncFailed,
 			"data_source", ds.ID, types.AuditOutcomeFailed,
 			map[string]any{"name": ds.Name, "type": ds.Type, "sync_log_id": syncLog.ID, "trigger": "manual"})
@@ -731,6 +735,15 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 	ctx, err = access.WithKBTaskWrite(ctx, kb, ds.TenantID)
 	if err != nil {
 		return fmt.Errorf("%w: data source KB does not belong to its tenant", asynq.SkipRetry)
+	}
+	if syncLog.Status == types.SyncLogStatusRunning {
+		if syncLog.DataSourceID != ds.ID || syncLog.TenantID != ds.TenantID {
+			return fmt.Errorf("sync log does not belong to data source: %w", asynq.SkipRetry)
+		}
+		ok, err := s.syncLogRepo.TouchRunningSync(ctx, syncLog)
+		if err != nil || !ok {
+			return err
+		}
 	}
 	wasPaused := ds.Status == types.DataSourceStatusPaused
 
