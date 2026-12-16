@@ -3,10 +3,11 @@
 """
 WeKnora wiki 恢复脚本(单线程逐篇处理).
 
-恢复两类文档:
-  failed  — 解析完成但最新 attempt 的 postprocess.wiki span 终态为 failed
-  nospan  — 解析完成但最新 attempt 没有 postprocess.wiki span(旧 attempt 可能已有页面,
-            reparse 后未刷新)
+恢复三类文档:
+  failed    — 解析完成但最新 attempt 的 postprocess.wiki span 终态为 failed
+  nospan    — 解析完成但最新 attempt 没有 postprocess.wiki span(旧 attempt 可能已有页面,
+              reparse 后未刷新)
+  cancelled — 解析被取消(parse_status='cancelled'),通过 reparse 重新进入处理流水线
 
 恢复方式: 逐篇调 POST /api/v1/knowledge/{id}/reparse,重跑完整流水线,
 解析完成后 wiki 摄取阶段自动执行.每次只触发一篇,等它的新 postprocess.wiki span
@@ -20,6 +21,7 @@ WeKnora wiki 恢复脚本(单线程逐篇处理).
   python3 wiki_recover.py --dry-run                  # 只列出待处理文档,不触发
   python3 wiki_recover.py --from 57                  # 从第 57 篇继续(中断续跑)
   python3 wiki_recover.py --only failed              # 只跑 failed 桶
+  python3 wiki_recover.py --only cancelled           # 只跑 cancelled 桶
   python3 wiki_recover.py --limit 10                 # 本次最多处理 10 篇
 """
 
@@ -126,10 +128,29 @@ ORDER BY d.title
 """
 
 
+CANCELLED_SQL = """
+WITH docs AS (
+  SELECT id, title FROM knowledges
+  WHERE knowledge_base_id='{kb}' AND deleted_at IS NULL AND parse_status='cancelled'
+),
+maxatt AS (
+  SELECT s.knowledge_id, MAX(s.attempt) AS max_attempt
+  FROM knowledge_processing_spans s
+  WHERE s.knowledge_id IN (SELECT id FROM docs)
+  GROUP BY s.knowledge_id
+)
+SELECT d.id, d.title, COALESCE(m.max_attempt, 0) AS prev_attempt
+FROM docs d
+LEFT JOIN maxatt m ON m.knowledge_id=d.id
+ORDER BY d.title
+"""
+
+
 def build_lists(kb: str):
     failed = psql_rows(FAILED_SQL.format(kb=kb))
     nospan = psql_rows(NOSPAN_SQL.format(kb=kb))
-    return failed, nospan
+    cancelled = psql_rows(CANCELLED_SQL.format(kb=kb))
+    return failed, nospan, cancelled
 
 # ---------- API ----------
 
@@ -234,7 +255,8 @@ def main():
     ap.add_argument("--email", default=os.environ.get("WEKNORA_EMAIL", ""))
     ap.add_argument("--password", default=os.environ.get("WEKNORA_PASSWORD", ""))
     ap.add_argument("--token", default="", help="已有 JWT,跳过登录")
-    ap.add_argument("--only", choices=["failed", "nospan", "all"], default="all")
+    ap.add_argument("--only", choices=["failed", "nospan", "cancelled", "all"],
+                    default="all")
     ap.add_argument("--from", dest="start_from", default="",
                     help="从第 N 篇(1-based)或 knowledge_id 前缀开始")
     ap.add_argument("--limit", type=int, default=0, help="本次最多处理多少篇")
@@ -252,16 +274,19 @@ def main():
     if tenant == 0:
         sys.exit("找不到知识库 %s" % kb)
 
-    failed, nospan = build_lists(kb)
+    failed, nospan, cancelled = build_lists(kb)
     print("知识库 %s (tenant %d)" % (kb, tenant))
     print("  failed(最新 attempt wiki 失败): %d 篇" % len(failed))
     print("  nospan(最新 attempt 无 wiki span): %d 篇" % len(nospan))
+    print("  cancelled(解析已取消): %d 篇" % len(cancelled))
 
     work = []
     if args.only in ("failed", "all"):
         work += [("failed", r) for r in failed]
     if args.only in ("nospan", "all"):
         work += [("nospan", r) for r in nospan]
+    if args.only in ("cancelled", "all"):
+        work += [("cancelled", r) for r in cancelled]
 
     if args.start_from:
         s = args.start_from
