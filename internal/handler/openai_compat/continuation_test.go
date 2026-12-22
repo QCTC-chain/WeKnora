@@ -15,6 +15,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -134,6 +135,39 @@ func TestGatewayContinuationDerivedThread(t *testing.T) {
 		"continued turns render only the newest user message: %q", qa2.Query)
 	require.NotContains(t, qa2.Query, "first question")
 	require.Contains(t, touched, created.ID, "continued threads slide their retention window")
+}
+
+// TestGatewayContinuationKeepsClientTools pins the M3-1 continuation
+// contract: trimming a continued turn to its newest user message must not
+// drop the request-level client tool definitions, otherwise follow-up turns
+// lose the bridge and the agent cannot use the caller's tools (e.g. shell /
+// file access in a harness) even though the first turn had them.
+func TestGatewayContinuationKeepsClientTools(t *testing.T) {
+	agent := gatewayAgentWithPolicy("agt-1", "")
+	sessions := &fakeGatewaySessions{script: answerScript}
+	sessions.thread = threadSession("sess-live", "user-1", "agt-1", time.Now())
+	fakes := completionsFakes{
+		agents:   &fakeAgentService{agents: []*types.CustomAgent{agent}},
+		sessions: sessions,
+		messages: &fakeGatewayMessages{},
+	}
+	body := `{"model":"agt-1","stream":false,` +
+		`"tools":[{"type":"function","function":{"name":"bash","description":"Run a shell command","parameters":{"type":"object"}}}],` +
+		`"messages":[{"role":"user","content":"first"},` +
+		`{"role":"assistant","content":"answer"},` +
+		`{"role":"user","content":"follow-up"}]}`
+	rec := serveCompletions(t, fakes, body, "user-1")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	sessions.mu.Lock()
+	require.NotEmpty(t, sessions.qaRequests)
+	qa := sessions.qaRequests[len(sessions.qaRequests)-1]
+	sessions.mu.Unlock()
+	require.Equal(t, "sess-live", qa.Session.ID)
+	require.Contains(t, qa.Query, "follow-up")
+	require.Len(t, qa.ClientTools, 1, "continued turns must keep the caller's bridge tools")
+	assert.Equal(t, "bash", qa.ClientTools[0].Name)
+	assert.True(t, qa.Suspendable, "a continued turn with client tools still parks on client-tool calls")
 }
 
 func TestGatewayContinuationExplicitHeader(t *testing.T) {

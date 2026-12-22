@@ -257,6 +257,10 @@ func (h *GatewayHandler) handleCompletions(c *gin.Context, proto string) {
 		lastUser := lastUserMessageIndex(req.Messages)
 		if lastUser >= 0 {
 			if trimmed, err := renderMessages(req.Messages[lastUser:], agent.Config.ImageUploadEnabled); err == nil {
+				// Tools are request-level, not part of the rendered history:
+				// keep the validated bridge tools when replacing turn with
+				// the newest-user-only slice.
+				trimmed.ClientTools = clientTools
 				turn = trimmed
 			}
 		}
