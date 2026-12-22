@@ -152,6 +152,26 @@ func TestDecodeBridgeResults(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "without tool_call_id")
 
+	// Foreign tool call IDs from another model in a shared harness thread are
+	// conversation history, not gateway answers: skip them.
+	foreign := "chatcmpl-tool-ba516a37f7506341"
+	results, err = decodeBridgeResults(key, []ChatMessage{
+		{Role: "tool", ToolCallID: wire, Content: ContentUnion{Text: "old"}},
+		{Role: "tool", ToolCallID: foreign, Content: ContentUnion{Text: "from another model"}},
+	}, now)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.Equal(t, "p1", results[0].call.PromptID)
+
+	// A foreign tool result after a stale gateway ID is still later history,
+	// not a trailing gateway answer batch that expired on the wire.
+	results, err = decodeBridgeResults(key, []ChatMessage{
+		{Role: "tool", ToolCallID: expired, Content: ContentUnion{Text: "stale"}},
+		{Role: "tool", ToolCallID: foreign, Content: ContentUnion{Text: "from another model"}},
+	}, now)
+	require.NoError(t, err)
+	require.Empty(t, results)
+
 	// A forged ID fails the MAC.
 	_, err = decodeBridgeResults(key, []ChatMessage{{Role: "tool", ToolCallID: bridgeCallIDPrefix + "junk"}}, now)
 	require.Error(t, err)
@@ -619,6 +639,32 @@ func TestChatCompletionsBridgeFollowUpTurnAfterAnsweredBatch(t *testing.T) {
 	resolved, err := broker.Store().Get(ctx, "p-ext")
 	require.NoError(t, err)
 	assert.Equal(t, types.AgentPromptAnswered, resolved.Status)
+
+	// Switching to another model in the same harness thread and back replays
+	// that model's tool traffic alongside the gateway rounds. Foreign tool
+	// call IDs are history and must not reject the next question.
+	foreignBody := `{"model":"agt-1","stream":false,` +
+		`"messages":[{"role":"user","content":"read it"},` +
+		`{"role":"tool","tool_call_id":"` + wire + `","content":"file body"},` +
+		`{"role":"assistant","content":"文件内容是……"},` +
+		`{"role":"user","content":"换个模型问一下"},` +
+		`{"role":"assistant","content":"","tool_calls":[{"id":"chatcmpl-tool-ba516a37f7506341","type":"function","function":{"name":"read_file","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"chatcmpl-tool-ba516a37f7506341","content":"another model result"},` +
+		`{"role":"assistant","content":"另一个模型的回答"},` +
+		`{"role":"user","content":"切回来继续总结"}]}`
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(foreignBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var foreignResp ChatCompletionResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &foreignResp))
+	require.NotEmpty(t, foreignResp.Choices)
+	assert.Contains(t, foreignResp.Choices[0].Message.Content, "答案")
+	qa = sessions.qaRequests[len(sessions.qaRequests)-1]
+	assert.Contains(t, qa.Query, "切回来继续总结")
+	assert.Nil(t, qa.Resume)
 }
 
 // TestChatCompletionsBridgeResumeWrongAgent proves the suspended run can only
