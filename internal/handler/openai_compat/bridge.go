@@ -204,7 +204,8 @@ func (m bridgeResultMap) byInternalID(id string) (bridgeResult, bool) {
 // history; only the trailing batch answers the suspension. An ID past its
 // expiry fails the request only when nothing decodable follows it — that is
 // the answer batch expiring on the wire — while the same ID further back is
-// stale history the broker already settled and is dropped.
+// stale history the broker already settled and is dropped. Tool results from
+// another model in a shared harness thread are history too and are ignored.
 func decodeBridgeResults(key []byte, msgs []ChatMessage, now time.Time) ([]bridgeResult, error) {
 	var results []bridgeResult
 	var staleTail error
@@ -214,6 +215,10 @@ func decodeBridgeResults(key []byte, msgs []ChatMessage, now time.Time) ([]bridg
 		}
 		if msg.ToolCallID == "" {
 			return nil, errors.New("tool message without tool_call_id")
+		}
+		if !strings.HasPrefix(msg.ToolCallID, bridgeCallIDPrefix) {
+			staleTail = nil
+			continue
 		}
 		call, err := decodeBridgeCallID(key, msg.ToolCallID, now)
 		if errors.Is(err, errBridgeCallExpired) {
