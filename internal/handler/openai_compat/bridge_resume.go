@@ -153,7 +153,7 @@ func (h *GatewayHandler) resumeToolBridge(
 		}
 		response.Results = append(response.Results, types.ExternalToolCallResult{
 			CallID:  call.CallID,
-			Content: result.content,
+			Content: types.ClampExternalToolResultContent(result.content),
 			IsError: result.isError,
 		})
 	}

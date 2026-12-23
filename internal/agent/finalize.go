@@ -15,6 +15,12 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
+// finalSynthesisEmptyRetryNotice asks the model to retry a final-answer stream
+// that stopped with no visible content (for example a provider returning
+// finish=stop with an empty content field). It is request-scoped and never
+// enters durable history.
+const finalSynthesisEmptyRetryNotice = "<runtime_event>{\"source\":\"runtime\",\"type\":\"empty_response_retry\",\"message\":\"The previous final-answer response contained no visible answer. Respond now with the requested final answer using the evidence already collected. Return visible answer text and do not return an empty response.\"}</runtime_event>"
+
 // streamFinalAnswerToEventBus streams the final answer generation through EventBus
 func (e *AgentEngine) streamFinalAnswerToEventBus(
 	ctx context.Context,
@@ -40,13 +46,14 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 	// messages. Tool output must retain its role and call ID; never promote it
 	// into user instructions during error recovery or iteration-limit synthesis.
 	messages := append([]chat.Message(nil), conversation...)
-	runtimeNotice := "<runtime_event>{\"source\":\"runtime\",\"type\":\"final_synthesis\",\"message\":\"Tool " +
+	baseRuntimeNotice := "<runtime_event>{\"source\":\"runtime\",\"type\":\"final_synthesis\",\"message\":\"Tool " +
 		"execution has ended for this run. Respond to the current task, including the " +
 		"latest user corrections and source restrictions in the conversation. Base " +
 		"claims on the evidence actually obtained; distinguish completed work from " +
 		"remaining work and explain any missing evidence. Use the user's requested " +
 		"language and format. Do not claim that an unperformed action " +
 		"succeeded.\"}</runtime_event>"
+	runtimeNotice := baseRuntimeNotice
 	if e.finalAnswerNeedsCompaction(messages, runtimeNotice) {
 		messages, _ = e.compactFinalAnswerContext(ctx, messages, state.CurrentRound+1,
 			runtimeNotice, compaction.ReasonThreshold)
@@ -62,11 +69,25 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 
 	var llmResult *streamLLMResult
 	var err error
-	// This phase has its own single overflow retry. The last tool results and
-	// the tool-free synthesis request differ from the preceding ReAct round.
-	for attempt := 0; attempt < 2; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
+	overflowRetries := 0
+	emptyRetries := 0
+	resetAttempt := func() {
+		if answerStreamed {
+			_ = e.eventBus.Emit(ctx, event.Event{
+				ID: answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
+				Data: event.AgentFinalAnswerData{Replace: true},
+			})
+		}
+		answerStreamed, providerDone, terminalContent = false, false, ""
+		splitter = agenttools.NewThinkStreamSplitter()
+	}
+	// This phase has its own single overflow retry and bounded empty-answer
+	// retries. The last tool results and the tool-free synthesis request differ
+	// from the preceding ReAct round; a provider that returns finish=stop with
+	// no visible content must be retried instead of failing the whole turn.
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
 		inputTokens := e.finalAnswerInputTokens(messages, runtimeNotice)
 		budget := e.clampCompletionBudgetToContext(inputTokens)
@@ -142,27 +163,56 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if err == nil || attempt == 1 || !overflow {
-			break
-		}
-		logger.Warnf(ctx, "[Agent][FinalAnswer] Context overflow; compacting before one retry: %v", err)
-		compacted, changed := e.compactFinalAnswerContext(ctx, messages, state.CurrentRound+1,
-			runtimeNotice, compaction.ReasonOverflow)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if !changed {
+		if overflow && overflowRetries == 0 {
+			overflowRetries++
+			logger.Warnf(ctx, "[Agent][FinalAnswer] Context overflow; compacting before one retry: %v", err)
+			compacted, changed := e.compactFinalAnswerContext(ctx, messages, state.CurrentRound+1,
+				runtimeNotice, compaction.ReasonOverflow)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if changed {
+				messages = compacted
+				resetAttempt()
+				continue
+			}
 			break // Sending the same rejected context again cannot recover.
 		}
-		messages = compacted
-		if answerStreamed {
-			_ = e.eventBus.Emit(ctx, event.Event{
-				ID: answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
-				Data: event.AgentFinalAnswerData{Replace: true},
-			})
+		if err != nil {
+			break
 		}
-		answerStreamed, providerDone, terminalContent = false, false, ""
-		splitter = agenttools.NewThinkStreamSplitter()
+		fullAnswer := agenttools.StripThinkBlocks(llmResult.Content)
+		if strings.TrimSpace(fullAnswer) != "" {
+			break
+		}
+		if emptyRetries < maxEmptyResponseRetries {
+			emptyRetries++
+			logger.Warnf(ctx, "[Agent][FinalAnswer] Empty visible content with stop - retrying (%d/%d)",
+				emptyRetries, maxEmptyResponseRetries)
+			resetAttempt()
+			runtimeNotice = baseRuntimeNotice + "\n" + finalSynthesisEmptyRetryNotice
+			if e.finalAnswerNeedsCompaction(messages, runtimeNotice) {
+				messages, _ = e.compactFinalAnswerContext(ctx, messages, state.CurrentRound+1,
+					runtimeNotice, compaction.ReasonThreshold)
+			}
+			continue
+		}
+		// Retries exhausted: close with a visible fallback instead of aborting
+		// the whole run with an empty answer error.
+		logger.Warnf(ctx, "[Agent][FinalAnswer] Empty visible content after %d retries - using fallback",
+			maxEmptyResponseRetries)
+		resetAttempt()
+		fallback := stalledAnswerFallback
+		_ = e.eventBus.Emit(ctx, event.Event{
+			ID: answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
+			Data: event.AgentFinalAnswerData{Content: fallback, Done: false},
+		})
+		_ = e.eventBus.Emit(ctx, event.Event{
+			ID: answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
+			Data: event.AgentFinalAnswerData{Content: "", Done: true},
+		})
+		state.FinalAnswer = fallback
+		return nil
 	}
 	if err != nil {
 		logger.Errorf(ctx, "[Agent][FinalAnswer] Final answer generation failed: %v", err)

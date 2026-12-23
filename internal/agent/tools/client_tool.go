@@ -213,10 +213,7 @@ func resultFromPrompt(prompt *types.AgentPrompt, callID string) *types.ExternalT
 // and the cap bounds what the validator already limited when the gateway
 // persisted the answer — it also keeps resumed snapshots small.
 func externalToolResult(r *types.ExternalToolCallResult) *types.ToolResult {
-	content := sanitizeExternalToolContent(r.Content)
-	if runes := len([]rune(content)); runes > types.MaxExternalToolResultRunes {
-		content = string([]rune(content)[:types.MaxExternalToolResultRunes]) + "\n…[truncated]"
-	}
+	content := types.ClampExternalToolResultContent(sanitizeExternalToolContent(r.Content))
 	if r.IsError {
 		return &types.ToolResult{Success: false, Error: content}
 	}

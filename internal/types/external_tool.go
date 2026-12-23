@@ -19,8 +19,9 @@ const (
 	// MaxExternalToolCallsPerRound caps one suspension's call batch: the
 	// OpenAI/Anthropic clients must execute them all before resuming.
 	MaxExternalToolCallsPerRound = 32
-	// MaxExternalToolResultRunes caps one tool result's text. Larger results
-	// fail validation instead of silently flooding the model context.
+	// MaxExternalToolResultRunes caps one tool result's text. The gateway
+	// clamps larger results before persisting them; the validator still
+	// rejects an over-cap row so tampered state cannot flood the context.
 	MaxExternalToolResultRunes = 32000
 	// MaxExternalToolNameRunes / MaxExternalToolDescRunes / MaxExternalToolParamsBytes
 	// bound the client tool definitions the gateway accepts per request.
@@ -76,6 +77,26 @@ type ClientToolSpec struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+// externalToolResultTruncatedNotice marks text cut by
+// ClampExternalToolResultContent; it counts against MaxExternalToolResultRunes.
+const externalToolResultTruncatedNotice = "\n…[truncated]"
+
+// ClampExternalToolResultContent shortens a client tool result to the
+// persisted cap, keeping the leading content and appending a truncation
+// notice inside the cap. Rune-safe for CJK text.
+func ClampExternalToolResultContent(content string) string {
+	runes := []rune(content)
+	if len(runes) <= MaxExternalToolResultRunes {
+		return content
+	}
+	notice := []rune(externalToolResultTruncatedNotice)
+	keep := MaxExternalToolResultRunes - len(notice)
+	if keep < 0 {
+		keep = 0
+	}
+	return string(runes[:keep]) + externalToolResultTruncatedNotice
 }
 
 // ValidateExternalToolCallResponse is the broker validator of
