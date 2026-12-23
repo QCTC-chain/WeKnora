@@ -202,15 +202,18 @@ func (m bridgeResultMap) byInternalID(id string) (bridgeResult, bool) {
 // decodeBridgeResults extracts the request's tool results in message order.
 // An OpenAI caller replays every earlier round's tool results as conversation
 // history; only the trailing batch answers the suspension. An ID past its
-// expiry fails the request only when nothing decodable follows it — that is
-// the answer batch expiring on the wire — while the same ID further back is
-// stale history the broker already settled and is dropped. Tool results from
-// another model in a shared harness thread are history too and are ignored.
+// expiry fails the request only when nothing follows it — that is the answer
+// batch expiring on the wire — while the same ID further back is stale history
+// the broker already settled and is dropped. A later user or assistant message
+// also marks the expired batch as history: the caller has moved on to a new
+// turn instead of submitting results. Tool results from another model in a
+// shared harness thread are history too and are ignored.
 func decodeBridgeResults(key []byte, msgs []ChatMessage, now time.Time) ([]bridgeResult, error) {
 	var results []bridgeResult
 	var staleTail error
 	for _, msg := range msgs {
 		if msg.Role != "tool" {
+			staleTail = nil
 			continue
 		}
 		if msg.ToolCallID == "" {

@@ -147,6 +147,17 @@ func TestDecodeBridgeResults(t *testing.T) {
 	}, now)
 	require.ErrorIs(t, err, errBridgeCallExpired)
 
+	// The same expired ID followed by a later turn is stale history: the
+	// caller has moved on to a new question, not submitted the expired batch.
+	results, err = decodeBridgeResults(key, []ChatMessage{
+		{Role: "user", Content: ContentUnion{Text: "old question"}},
+		{Role: "tool", ToolCallID: expired, Content: ContentUnion{Text: "stale"}},
+		{Role: "assistant", Content: ContentUnion{Text: "old answer"}},
+		{Role: "user", Content: ContentUnion{Text: "new question"}},
+	}, now)
+	require.NoError(t, err)
+	require.Empty(t, results)
+
 	// A tool message without an ID is a protocol error.
 	_, err = decodeBridgeResults(key, []ChatMessage{{Role: "tool", Content: ContentUnion{Text: "x"}}}, now)
 	require.Error(t, err)
@@ -665,6 +676,64 @@ func TestChatCompletionsBridgeFollowUpTurnAfterAnsweredBatch(t *testing.T) {
 	qa = sessions.qaRequests[len(sessions.qaRequests)-1]
 	assert.Contains(t, qa.Query, "切回来继续总结")
 	assert.Nil(t, qa.Resume)
+}
+
+// TestChatCompletionsBridgeFollowUpTurnAfterExpiredBatch proves a new question
+// in an old thread still works when the replayed history carries an expired
+// gateway tool-call ID. Only a trailing expired batch is a failed submission;
+// an expired ID followed by later turns is stale history.
+func TestChatCompletionsBridgeFollowUpTurnAfterExpiredBatch(t *testing.T) {
+	tenant := uint64(42)
+	broker := hitl.NewBroker(nil, nil)
+	broker.RegisterKind(types.AgentPromptKindExternalToolCall, types.ValidateExternalToolCallResponse)
+
+	sessions := &fakeGatewaySessions{script: answerScript}
+	sessions.existing = &types.Session{
+		ID: "sess-x", TenantID: tenant, Kind: types.SessionKindGateway,
+		LastRequestState: &types.SessionLastRequestState{AgentID: "agt-1"},
+	}
+	sessions.thread = sessions.existing
+	agents := &fakeAgentService{agents: []*types.CustomAgent{gatewayAgentWithPolicy("agt-1", "")}}
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	handler := NewGatewayHandler(agents, sessions, &fakeGatewayMessages{}, nil, nil, nil, nil, broker, testGatewayCfg)
+	router.POST("/v1/chat/completions", func(c *gin.Context) {
+		c.Request = c.Request.WithContext(
+			context.WithValue(c.Request.Context(), types.TenantIDContextKey, tenant))
+		c.Next()
+	}, handler.ChatCompletions)
+
+	now := time.Now()
+	expiredAt := now.Add(-time.Minute)
+	expired := encodeBridgeCallID(toolBridgeKey(handler.gateway), "p-old", "call-a", &expiredAt, expiredAt.Add(-time.Hour))
+
+	followUp := `{"model":"agt-1","stream":false,` +
+		`"messages":[{"role":"user","content":"read it"},` +
+		`{"role":"assistant","content":"","tool_calls":[{"id":"` + expired + `","type":"function","function":{"name":"read_file","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"` + expired + `","content":"file body"},` +
+		`{"role":"assistant","content":"文件内容是……"},` +
+		`{"role":"user","content":"总结一下"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(followUp))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	require.NotEmpty(t, sessions.qaRequests)
+	qa := sessions.qaRequests[len(sessions.qaRequests)-1]
+	assert.Contains(t, qa.Query, "总结一下")
+	assert.Nil(t, qa.Resume)
+
+	// A request that ends on the expired batch is still a failed submission.
+	expiredSubmission := `{"model":"agt-1","stream":false,` +
+		`"messages":[{"role":"user","content":"read it"},` +
+		`{"role":"tool","tool_call_id":"` + expired + `","content":"file body"}]}`
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(expiredSubmission))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "gateway tool call expired")
 }
 
 // TestChatCompletionsBridgeResumeWrongAgent proves the suspended run can only

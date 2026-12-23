@@ -80,6 +80,11 @@ func (h *GatewayHandler) resumeToolBridge(
 		writeProtoParam(c, proto, http.StatusBadRequest, "messages", err.Error())
 		return true
 	}
+	// Every gateway call ID in the history was expired stale history followed
+	// by later turns, so there is no result submission to route to the bridge.
+	if len(results) == 0 {
+		return false
+	}
 	promptID := ""
 	wireResults := bridgeResultMap{}
 	for _, r := range results {
