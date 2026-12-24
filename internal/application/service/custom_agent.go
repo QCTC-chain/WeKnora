@@ -803,6 +803,12 @@ func (s *customAgentService) getSuggestedQuestions(
 					Source:   "agent_config",
 				})
 			}
+			// Curated prompts beyond the visible slots must still get a chance to
+			// show. Shuffle so every configured item rotates through the starter
+			// list instead of only the first N ever appearing.
+			rand.Shuffle(len(curated), func(i, j int) {
+				curated[i], curated[j] = curated[j], curated[i]
+			})
 		}
 		if suggestionConfig.Starters.Mode == types.SuggestionModeCurated {
 			return s.truncateQuestions(curated, limit), nil
