@@ -151,6 +151,11 @@ type ModelParameters struct {
 	// process-wide model.max_concurrency". Interactive user-facing calls are
 	// never gated. Only chat / vlm / embedding honour this (see limiter.Gate).
 	MaxConcurrency int `yaml:"max_concurrency,omitempty" json:"max_concurrency,omitempty"`
+	// MaxRPM caps outbound requests per minute to THIS remote embedding model.
+	// 0 (the default) disables rate limiting. Provider-side RPM limits apply
+	// across every chunk/query request, not just concurrent calls, so this is
+	// enforced per HTTP request rather than per batch window.
+	MaxRPM int `yaml:"max_rpm,omitempty" json:"max_rpm,omitempty"`
 	// WeKnoraCloud 厂商专用凭证
 	AppID     string `yaml:"app_id,omitempty"     json:"app_id,omitempty"`
 	AppSecret string `yaml:"app_secret,omitempty" json:"app_secret,omitempty"` // AES-256 加密存储，实际承载上游 API Key

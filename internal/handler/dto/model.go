@@ -218,6 +218,7 @@ type ModelParametersDTO struct {
 	ContextWindow       int                       `json:"context_window,omitempty"`
 	MaxOutputTokens     int                       `json:"max_output_tokens,omitempty"`
 	MaxConcurrency      int                       `json:"max_concurrency,omitempty"`
+	MaxRPM              int                       `json:"max_rpm,omitempty"`
 	AppID               string                    `json:"app_id,omitempty"`
 	Spec                *types.ModelSpecOverride  `json:"spec,omitempty"`
 }
@@ -242,6 +243,7 @@ func NewModelResponse(ctx context.Context, m *types.Model) *ModelResponse {
 		ContextWindow:       m.Parameters.ContextWindow,
 		MaxOutputTokens:     m.Parameters.MaxOutputTokens,
 		MaxConcurrency:      m.Parameters.MaxConcurrency,
+		MaxRPM:              m.Parameters.MaxRPM,
 		AppID:               m.Parameters.AppID,
 		Spec:                m.Parameters.Spec,
 	}

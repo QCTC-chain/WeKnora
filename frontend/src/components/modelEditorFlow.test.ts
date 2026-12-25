@@ -231,7 +231,7 @@ for (const type of ['chat', 'embedding', 'rerank', 'vllm', 'asr']) {
         baseUrl: 'https://example.com/rerank', apiKey: 'old-key', appSecret: 'old-secret',
         customHeaders: [{ key: 'X-Old', value: 'old' }], extraConfig: { api: 'old-api', remote_model_name: 'old-name' },
         dimension: 1024, supportsDimensionOverride: true, supportsVision: true, interfaceType: 'ollama',
-        contextWindow: 64000, maxOutputTokens: 4096, maxConcurrency: 8, isDefault: true,
+        contextWindow: 64000, maxOutputTokens: 4096, maxConcurrency: 8, maxRpm: 60, isDefault: true,
         thinkingControl: 'old-thinking', spec: { context_window: 64000 }, specCompat: '{"old":true}',
       })
       await nextTick()
@@ -257,7 +257,7 @@ for (const type of ['chat', 'embedding', 'rerank', 'vllm', 'asr']) {
       for (const field of ['modelName', 'displayName', 'baseUrl', 'apiKey', 'appSecret', 'thinkingControl', 'specCompat']) {
         assert.equal(f.vm.formData[field], '', field)
       }
-      for (const field of ['dimension', 'interfaceType', 'contextWindow', 'maxOutputTokens', 'maxConcurrency']) {
+      for (const field of ['dimension', 'interfaceType', 'contextWindow', 'maxOutputTokens', 'maxConcurrency', 'maxRpm']) {
         assert.equal(f.vm.formData[field], undefined, field)
       }
       for (const field of ['supportsDimensionOverride', 'supportsVision', 'isDefault']) {

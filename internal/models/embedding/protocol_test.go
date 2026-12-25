@@ -181,6 +181,33 @@ func TestPoolHonoursConcurrencyLimit(t *testing.T) {
 	}
 }
 
+func TestPoolHonoursMaxRPM(t *testing.T) {
+	t.Setenv("BATCH_EMBED_SIZE", "1")
+	allowLoopback(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"data":[{"index":0,"embedding":[1]}]}`)
+	}))
+	t.Cleanup(server.Close)
+	pool, err := ants.NewPool(4)
+	require.NoError(t, err)
+	t.Cleanup(pool.Release)
+	// 600 RPM spaces requests 100ms apart; 3 one-text sub-batches take >= 200ms.
+	embedder, err := newEmbedder(Config{
+		Source: types.ModelSourceRemote, Provider: "generic",
+		BaseURL: server.URL + "/v1", ModelName: "m", ModelID: "rpm-test",
+		MaxRPM: 600,
+	}, NewBatchEmbedder(pool), nil)
+	require.NoError(t, err)
+
+	start := time.Now()
+	got, err := embedder.BatchEmbedWithPool(context.Background(), embedder, []string{"a", "b", "c"})
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	if elapsed := time.Since(start); elapsed < 180*time.Millisecond {
+		t.Fatalf("three requests at 600 RPM returned after %v, want >= 180ms", elapsed)
+	}
+}
+
 // Embedding a query is a single call that must carry the query mark all the
 // way down; the retrieval pipeline reaches it through Embed, not BatchEmbed.
 func TestEmbedCarriesTheQueryMark(t *testing.T) {

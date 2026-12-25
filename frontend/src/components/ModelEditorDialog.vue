@@ -548,6 +548,14 @@
           <p class="form-desc">{{ $t('model.editor.maxConcurrencyDesc') }}</p>
         </div>
 
+        <!-- Embedding provider request-per-minute cap; 0/empty means unlimited. -->
+        <div v-if="activeModelType === 'embedding'" class="form-item">
+          <label class="form-label">{{ $t('model.editor.maxRpmLabel') }}</label>
+          <t-input v-model.number="formData.maxRpm" type="number" :min="0" :max="100000"
+            :placeholder="$t('model.editor.maxRpmPlaceholder')" />
+          <p class="form-desc">{{ $t('model.editor.maxRpmDesc') }}</p>
+        </div>
+
         <!--
           高级：协议覆盖 / 远端模型名 / 目录 compat 覆盖，以及仅旧数据才显示的
           thinking_control 兼容选择。默认折叠，绝大多数用户无需触碰。
@@ -682,6 +690,8 @@ interface ModelFormData {
   contextWindow?: number
   /** 后台任务对该模型的并发上限；0/undefined 表示沿用全局默认。仅 chat/embedding/vllm 生效。 */
   maxConcurrency?: number
+  /** embedding 每分钟请求上限（厂商 RPM）；0/undefined 表示不限制。 */
+  maxRpm?: number
   /** 对话/VLM 单次输出上限（token）。空/0 表示使用目录默认。 */
   maxOutputTokens?: number
   /**
@@ -1334,6 +1344,7 @@ const formData = ref<ModelFormData>({
   supportsVision: false,
   contextWindow: undefined,
   maxConcurrency: undefined,
+  maxRpm: undefined,
   maxOutputTokens: undefined,
   thinkingControl: '',
   extraConfig: {},
@@ -1619,6 +1630,7 @@ const resetForm = () => {
     supportsVision: false,
     contextWindow: undefined,
     maxConcurrency: undefined,
+    maxRpm: undefined,
     maxOutputTokens: undefined,
     thinkingControl: '',
     extraConfig: {},

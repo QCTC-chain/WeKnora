@@ -2,7 +2,9 @@ package retriever
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/models/api"
 	"github.com/Tencent/WeKnora/internal/models/embedding"
 	"github.com/Tencent/WeKnora/internal/models/utils"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -25,10 +28,17 @@ import (
 const safetyMaxChars = 20000
 
 // embedRetryAttempts and embedRetryBaseDelay control the exponential backoff
-// applied to BatchEmbedWithPool calls.
+// applied to BatchEmbedWithPool calls. Rate-limited replies wait on their own
+// longer schedule because a provider's RPM window is measured in tens of
+// seconds, far longer than the transient-error backoff.
 const (
 	embedRetryAttempts  = 5
 	embedRetryBaseDelay = 200 * time.Millisecond
+)
+
+var (
+	embedRateLimitRetryBaseDelay = 5 * time.Second
+	embedRateLimitRetryMaxDelay  = 60 * time.Second
 )
 
 var embeddingImagePayloadPatterns = []*regexp.Regexp{
@@ -189,10 +199,15 @@ func filterEmbeddable(ctx context.Context, indexInfoList []*types.IndexInfo) []*
 }
 
 // batchEmbedWithBackoff calls BatchEmbedWithPool with exponential backoff on
-// transient failures (200 / 400 / 800 / 1600 / 3200 ms). It returns the last
-// embedding result on success or the last error if every attempt failed.
+// transient failures (200 / 400 / 800 / 1600 / 3200 ms). HTTP 429 replies use
+// a separate longer schedule (5s, 10s, 20s, 40s, capped at 60s) and honour the
+// vendor's Retry-After, so a per-minute quota window can actually reset before
+// the next attempt instead of burning every retry inside the first few
+// seconds. It returns the last embedding result on success or the last error if
+// every attempt failed.
 func batchEmbedWithBackoff(ctx context.Context, embedder embedding.Embedder, contentList []string) ([][]float32, error) {
 	delay := embedRetryBaseDelay
+	rateLimitDelay := embedRateLimitRetryBaseDelay
 	var (
 		embeddings [][]float32
 		err        error
@@ -204,15 +219,36 @@ func batchEmbedWithBackoff(ctx context.Context, embedder embedding.Embedder, con
 		}
 		logger.Errorf(ctx, "BatchEmbedWithPool attempt %d/%d failed: %v", attempt+1, embedRetryAttempts, err)
 		if attempt+1 < embedRetryAttempts {
+			wait := delay
+			if rateWait, ok := embeddingRateLimitWait(err, rateLimitDelay); ok {
+				wait = rateWait
+				rateLimitDelay = min(rateLimitDelay*2, embedRateLimitRetryMaxDelay)
+			} else {
+				delay *= 2
+			}
 			select {
-			case <-time.After(delay):
+			case <-time.After(wait):
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-			delay *= 2
 		}
 	}
 	return embeddings, err
+}
+
+// embeddingRateLimitWait reports whether err is an HTTP 429 from the
+// embedding provider and how long to wait before retrying it. The vendor's
+// Retry-After wins when it is longer than the local schedule.
+func embeddingRateLimitWait(err error, delay time.Duration) (time.Duration, bool) {
+	var httpErr *api.HTTPError
+	if !stderrors.As(err, &httpErr) || httpErr.StatusCode != http.StatusTooManyRequests {
+		return 0, false
+	}
+	wait := delay
+	if after := httpErr.RetryAfter(); after > wait {
+		wait = after
+	}
+	return wait, true
 }
 
 // sanitizeForEmbedding caps content length at safetyMaxChars characters so

@@ -12,6 +12,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/models/api/googleembeddings"
 	"github.com/Tencent/WeKnora/internal/models/api/openaiembeddings"
 	"github.com/Tencent/WeKnora/internal/models/imageprep"
+	"github.com/Tencent/WeKnora/internal/models/limiter"
 	modelruntime "github.com/Tencent/WeKnora/internal/models/runtime"
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -106,6 +107,7 @@ func newRemoteEmbedder(config Config, pooler EmbedderPooler) (Embedder, error) {
 		modelName:      config.ModelName,
 		modelID:        config.ModelID,
 		dimensions:     config.Dimensions,
+		maxRPM:         config.MaxRPM,
 		EmbedderPooler: pooler,
 	}, nil
 }
@@ -122,6 +124,7 @@ type protocolEmbedder struct {
 	modelName  string
 	modelID    string
 	dimensions int
+	maxRPM     int
 	EmbedderPooler
 }
 
@@ -155,6 +158,9 @@ func (e *protocolEmbedder) BatchEmbed(ctx context.Context, texts []string) ([][]
 	// here would multiply past both, and a one-text-per-request vendor would
 	// turn every pool chunk into a burst.
 	for _, batch := range batches {
+		if err := limiter.WaitRPM(ctx, e.modelID, e.maxRPM); err != nil {
+			return nil, err
+		}
 		vectors, err := e.inner.Embed(ctx, batch.Items, kind)
 		if err != nil {
 			return nil, err
@@ -200,6 +206,9 @@ func (e *protocolEmbedder) BatchEmbedImages(ctx context.Context, images []Image)
 	// Serial for the same reason as BatchEmbed.
 	for start := 0; start < len(images); start += limit {
 		batch := images[start:min(start+limit, len(images))]
+		if err := limiter.WaitRPM(ctx, e.modelID, e.maxRPM); err != nil {
+			return nil, err
+		}
 		vectors, err := e.images.EmbedImages(ctx, batch, kind)
 		if err != nil {
 			return nil, err

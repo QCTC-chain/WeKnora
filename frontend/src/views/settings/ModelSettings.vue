@@ -428,6 +428,7 @@ function convertToLegacyFormat(model: ModelConfig) {
     supportsVision: model.parameters.supports_vision || false,
     contextWindow: model.parameters.context_window || undefined,
     maxConcurrency: model.parameters.max_concurrency,
+    maxRpm: model.parameters.max_rpm,
     maxOutputTokens: model.parameters.max_output_tokens || undefined,
     customHeaders: model.parameters.custom_headers
       ? Object.entries(model.parameters.custom_headers).map(([key, value]) => ({ key, value: String(value) }))
@@ -757,6 +758,10 @@ const handleModelSave = async (modelData: any) => {
         ...(['chat', 'embedding', 'vllm'].includes(saveType)
           && Number(modelData.maxConcurrency) > 0
           ? { max_concurrency: Number(modelData.maxConcurrency) }
+          : {}),
+        // embedding 请求速率上限（RPM）：0/空不限制。
+        ...(saveType === 'embedding' && Number(modelData.maxRpm) > 0
+          ? { max_rpm: Math.round(Number(modelData.maxRpm)) }
           : {})
       }
     }

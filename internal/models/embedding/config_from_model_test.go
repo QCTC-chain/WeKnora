@@ -22,6 +22,7 @@ func TestConfigFromModel(t *testing.T) {
 			},
 			ExtraConfig:   map[string]string{"region": "us-east"},
 			CustomHeaders: map[string]string{"X-Gateway": "g1"},
+			MaxRPM:        60,
 		},
 	}
 
@@ -40,6 +41,9 @@ func TestConfigFromModel(t *testing.T) {
 	}
 	if cfg.ExtraConfig["region"] != "us-east" {
 		t.Errorf("ExtraConfig not propagated: %+v", cfg.ExtraConfig)
+	}
+	if cfg.MaxRPM != 60 {
+		t.Errorf("MaxRPM not propagated: %+v", cfg)
 	}
 	if cfg.AppID != "app" || cfg.AppSecret != "secret" {
 		t.Errorf("cloud creds mismatch: %+v", cfg)
